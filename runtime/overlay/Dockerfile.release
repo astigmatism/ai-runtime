@@ -17,7 +17,6 @@ RUN set -eu; \
     ln -s terminal/python .venv; \
     set -- components/engine/*; [ "$#" -eq 1 ]; \
     test -x "$1/strata"; ln -s "$1" engine; \
-    ln -s seed/third_party third_party; \
     chmod a+w /opt/strata
 COPY strata-vision-entrypoint.sh /opt/strata/docker-entrypoint.sh
 COPY strata-source-server.sh /opt/strata/strata-source-server.sh

@@ -591,10 +591,15 @@ class ConfigurationTests(unittest.TestCase):
         # service, because an engine pins one image id -- and because that image carries no SASS a
         # Turing card can execute: it starts, passes its own health check, and dies at its first kernel
         # launch, which is what require_engine_architecture refuses at render now.
+        # A seventh and eighth, dated 2026-12-04: the Strata 0.2.24 (engine 0.1.72) cuda13 line,
+        # staged the way the 0.2.8 entries were -- the entries ship before the machines' private
+        # profiles move to them, and the 0.2.8 entries stay the rollback target while referenced.
+        # 0.2.25 has no cuda13 image, so this is the newest line the house can pin.
         self.assertEqual(set(engines), {'qwen38-dual-836d571',
                                         'strata-7695859aa13a', 'strata-296b59d2f73c',
                                         'strata-vision-296b59d2f73c', 'strata-sm75-296b59d2f73c',
-                                        'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb'})
+                                        'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
+                                        'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c'})
         engine = engines['qwen38-dual-836d571']
         self.assertEqual(engine['revision'], '836d57176dc699a726c55418e4f96b8ca628e1bf')
         self.assertEqual(engine['tag'], 'local/llama.cpp:qwen38-dual-836d57176dc6')
@@ -2192,8 +2197,12 @@ class ConfigurationNamingTests(unittest.TestCase):
         # 0.1.44.1, until the encoder that joined the image on 2026-10-16 has earned its place.
         # Release candidates are staged before private machine profiles move; the
         # controller-only publication must preserve the existing inference launch.
+        # The 0.2.24 entries (2026-12-04) are staged the same way: the fixtures keep the 0.2.8
+        # engines until a machine's own record moves to the new line, and the 0.2.8 entries are
+        # the rollback target of that move, so all four stay registered and unreferenced here.
         rollback = {'strata-7695859aa13a', 'strata-296b59d2f73c',
-                    'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb'}
+                    'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
+                    'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c'}
         used = set()
         for name in DEFINITIONS:
             definition = read(machine.HOME / (name + '.json'))
