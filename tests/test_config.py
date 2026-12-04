@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -114,6 +115,14 @@ ENGINES = read(ROOT / 'config/shared.json')['engines']
 # types, --fit, the host-RAM prompt cache budget) are not published for it.
 SOLO = 'flash-next-strata-solo-thinking-recovery'
 RECOVERY = SOLO
+# The Strata 0.2.27 engine registered on 2026-12-04 for Qwen4-35B-A3B, and the only engine entry in
+# this house that maps --vision without mapping --vision-device. No configuration of this fixture
+# machine runs it yet -- the profile that does is staged on the machine that measured it -- so these
+# tests reach it the way a machine moves to it: a body whose `engine` line names it.
+QWEN4 = 'strata-q4-117c554a849e'
+# The deployment adapter the entry's reasoning_close_retry receipt vouches for. It is not a claim
+# about the engine inside the image; it is a claim about this file, so it is checked against it.
+QWEN4_ADAPTER_SHA256 = '86484b4a07ed39ca2e6df460eaa601d65218193b82c452f8342275cc8d60b6e2'
 # The alias the household's default model carries for the legacy Ollama surface. It is the
 # compatibility ID, not the one a contract client sends, so it is never the only alias an entry has.
 COMPATIBILITY_ALIAS = 'local-active'
@@ -595,11 +604,21 @@ class ConfigurationTests(unittest.TestCase):
         # staged the way the 0.2.8 entries were -- the entries ship before the machines' private
         # profiles move to them, and the 0.2.8 entries stay the rollback target while referenced.
         # 0.2.25 has no cuda13 image, so this is the newest line the house can pin.
+        # A ninth, same day: strata-q4-117c554a849e, the 0.2.27 cuda13 line, registered for one model
+        # -- Qwen4-35B-A3B -- and for nothing else. It is not a new engine in the sense the seventh and
+        # eighth were: the image carries the generic 0.1.73 engine plus a shape component, strata-q4-lite
+        # 0.1.74 (the same engine program compiled with -DSTRATA_GEOMETRY=q4_lite), and the terminal picks
+        # the shape by the model's family, so `components/engine/` still holds one directory. Qwen4
+        # support landed upstream in 0.2.26, which was never published for cuda13 -- the same gap this
+        # host recorded for 0.2.25 -- and 0.2.27 is what latest-cuda13 points at. The addition is inert
+        # for what is running: the two 0.2.24 entries keep serving Qwen3.8 Flash-Next and stay the
+        # rollback, and a configuration this host has live renders identically with and without it.
         self.assertEqual(set(engines), {'qwen38-dual-836d571',
                                         'strata-7695859aa13a', 'strata-296b59d2f73c',
                                         'strata-vision-296b59d2f73c', 'strata-sm75-296b59d2f73c',
                                         'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
-                                        'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c'})
+                                        'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c',
+                                        QWEN4})
         engine = engines['qwen38-dual-836d571']
         self.assertEqual(engine['revision'], '836d57176dc699a726c55418e4f96b8ca628e1bf')
         self.assertEqual(engine['tag'], 'local/llama.cpp:qwen38-dual-836d57176dc6')
@@ -1242,6 +1261,68 @@ class EnvironmentEngineTests(unittest.TestCase):
                 len(service['deploy']['resources']['reservations']['devices'][0]['device_ids']), 4)
             self.assertEqual(bundle['catalog']['models'][0]['input_modalities'], ['text'])
 
+    def test_an_entry_that_maps_no_encoder_device_is_lent_no_card(self):
+        """The engine's map is the only thing that asks for the shared vision GPU, not host.json.
+
+        `strata-q4-117c554a849e` (Strata 0.2.27, 2026-12-04) maps `--vision` and every argument its
+        profile states, and leaves `--vision-device` out on purpose: upstream records that the Qwen4
+        UD GGUF builds stop at load with the picture reader enabled, so the first profile of that
+        model is text-only. On this host a profile cannot make that refusal by writing `--vision no`,
+        because the moment an entry maps the device the renderer takes over the question -- it flips
+        `--vision` to yes and publishes the image modalities, the encoder card and the GPU mmproj
+        offload whatever the body says (engine_vision_gpu, docs/shared-vision.md). The way this entry
+        says no is by offering no device to place. Pinned because the tempting simplification is to
+        derive the reservation from `host.vision_gpu_id` alone, and that reading hands this container
+        a fifth card for an encoder its run config does not run: the entry point then refuses the
+        boot -- "the container states a card for an encoder vision is told not to run",
+        runtime/overlay/strata-vision-entrypoint.sh -- after the switch has already spent the drain on
+        the model this configuration replaces.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, host = machine.tree(Path(tmp))
+            path = home / (SOLO + '.json')
+            definition = read(path)
+            definition['engine'] = QWEN4
+            path.write_text(json.dumps(definition))
+            host = vision_host(host)
+            text = text_gpus(host, definition)
+            self.assertEqual(len(text), 4)
+            bundle = render(config, host, SOLO)
+            service = bundle['compose']['services'][STRATA_SOLO]
+            entry = bundle['catalog']['models'][0]
+            # Four cards in the container, all four of them the language model's, and the picture
+            # reader off in the one variable the image reads.
+            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
+            self.assertEqual(service['environment']['VISION'], 'no')
+            self.assertNotIn('VISION_DEVICE', service['environment'])
+            self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                text)
+            # And the catalog publishes what the container can actually do, not what the body of the
+            # configuration it was copied from promised: that body declares images, and a card the
+            # container cannot name would have made the promise a lie the router routes on.
+            self.assertEqual(entry['input_modalities'], ['text'])
+            self.assertIs(entry['capability_profile']['vision'], False)
+            self.assertEqual(entry['mmproj_offload'], 'none')
+            for key in ('vision_gpu_uuid', 'vision_device', 'vision_gpu_shared', 'cuda_visible_devices'):
+                self.assertNotIn(key, entry)
+            # One line of one engine's map is the whole difference. The same body on the same host, on
+            # the 0.2.24 entry that does map the device, is the row above plus the encoder: five cards,
+            # CUDA4 for the reader, and images in the catalog. If those two renderings ever agree, it
+            # is the reservation that moved and not the engine.
+            definition['engine'] = 'strata-vision-70ac2f24647c'
+            path.write_text(json.dumps(definition))
+            bundle = render(config, host, SOLO)
+            service = bundle['compose']['services'][STRATA_SOLO]
+            entry = bundle['catalog']['models'][0]
+            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3,4')
+            self.assertEqual((service['environment']['VISION'],
+                service['environment']['VISION_DEVICE']), ('yes', '4'))
+            self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                [*text, VISION])
+            self.assertEqual(entry['input_modalities'], ['text', 'image'])
+            self.assertIs(entry['capability_profile']['vision'], True)
+            self.assertEqual(entry['mmproj_offload'], 'gpu')
+
     def test_the_rope_statements_refuse_on_the_image_without_the_entry_point(self):
 
         # The rollback story for the ring is the story for every entry-point fact: the text-only tag
@@ -1406,6 +1487,67 @@ class EnvironmentEngineTests(unittest.TestCase):
         # Being told which card its encoder runs on is the whole difference between an engine the
         # renderer may lend the shared vision GPU to and one it has to leave the card out of.
         self.assertEqual(engine['environment']['--vision-device'], 'VISION_DEVICE')
+
+    def test_the_qwen4_engine_is_pinned_to_the_image_this_host_built(self):
+        """The identity of the 0.2.27 entry, and the two things about it that are not boilerplate.
+
+        Everything below was read off the candidate on the host that built it on 2026-12-04
+        (ops/reports/20261204-qwen4-35b-a3b/RECEIPT.md). The revision is the commit `v0.2.27` points
+        at; the base is the immutable `0.2.27-cuda13` release image, which is what `latest-cuda13`
+        names, because Qwen4 support shipped in 0.2.26 and 0.2.26-cuda13 was never published -- the
+        same registry gap this host recorded for 0.2.25-cuda13 during the 0.2.24 upgrade, and the
+        reason the pin is a 0.2.27 and not a 0.2.26.
+        """
+        engine = ENGINES[QWEN4]
+        self.assertEqual(engine['tag'], 'local/strata:0.2.27-cuda13-runtime')
+        self.assertEqual(engine['revision'], '117c554a849ee34b46be7055de552d32fb1aa2b1')
+        self.assertEqual(engine['release'], 'v0.2.27')
+        self.assertEqual(engine['repository'], 'https://github.com/Niko1221/Strata')
+        # The id is this box's build of the deployment adapter over that base, and BuildKit attaches a
+        # per-build attestation, so it is a receipt for one build rather than a reproducible digest of
+        # the source: a rebuild that lands a different id is re-pinned here and reconciled on the host
+        # before the first start, never remembered from an older build. What identifies the content is
+        # the adapter's own sha256, verified inside the image and asserted below against this checkout.
+        self.assertEqual(engine['image_id'],
+            'sha256:9173e4028e1bd7b0f20d1aebb990f1b3beefff87f7396d1b7e3e69bc999da62c')
+        self.assertEqual(engine['build_base_digest'], engine['runtime_base_digest'])
+        self.assertEqual(engine['build_base_digest'],
+            'sha256:4a887b3c4c39554aa92cea5318de58a15acd87a6743bdb59e5d4733d072ccf34')
+        # sm_86 and sm_89 are this box; sm_75 and sm_120 are the other machines' cards, the same set
+        # the 0.2.24 line carries.
+        self.assertEqual(engine['cuda_architectures'], ['75', '86', '89', '120'])
+        self.assertEqual(engine['interface'], 'environment')
+        self.assertTrue(engine['runs_as_image_user'])
+        # The first start reads 31 GB of shards and installs the model's own derived state -- trunk
+        # view, expert pack, MTP drafter -- before it answers, so the window is the one the host
+        # measured and not the default 450 s.
+        self.assertGreater(engine['readiness_wait_seconds'], 450)
+        # What the adapter image is told to run, and what it would run if this block were left out:
+        # the house defaults are a llama.cpp container, so an engine entry that names no entry point
+        # arrives asking for /app/llama-server with a 180 s health-check grace, which is a container
+        # that never starts and a first boot marked unhealthy while it is still reading its shards.
+        defaults = engine['container_defaults']
+        self.assertEqual(defaults['entrypoint'], ['./docker-entrypoint.sh'])
+        self.assertIs(defaults['read_only'], False)
+        self.assertEqual(defaults['healthcheck']['start_period'], '3600s')
+        self.assertEqual(defaults['healthcheck']['retries'], 8)
+        # The two statements that make this entry what it is.
+        self.assertEqual(engine['environment']['--vision'], 'VISION')
+        self.assertNotIn('--vision-device', engine['environment'],
+            QWEN4 + ' gained an encoder device: on a host that states a vision_gpu_id the renderer '
+            'turns the picture reader on regardless of the profile, and the Qwen4 UD builds stop at '
+            'load with it enabled -- see '
+            'test_an_entry_that_maps_no_encoder_device_is_lent_no_card')
+        # The reasoning-stop receipt, which config.engine_reasoning_close_retry demands in order to
+        # let a profile state the switch at all: it is tied to the image id, and what it vouches for is
+        # the deployment adapter. So the hash it names is checked against the file the adapter is
+        # built from, and a future edit of that file without a re-earned receipt fails here.
+        self.assertEqual(engine['reasoning_close_retry']['image_id'], engine['image_id'])
+        adapter = (ROOT / 'runtime' / 'overlay' / 'strata-vision-entrypoint.sh').read_bytes()
+        self.assertEqual(hashlib.sha256(adapter).hexdigest(), QWEN4_ADAPTER_SHA256,
+            'the deployment adapter changed; the reasoning_close_retry receipt of ' + QWEN4 +
+            ' (and of the two 0.2.24 entries) vouches for these bytes')
+        self.assertIn(QWEN4_ADAPTER_SHA256, engine['reasoning_close_retry']['why'])
 
     def test_a_new_lever_ships_with_its_measurement_and_its_instrument(self):
         # A configuration that states a hypothesis is a question the portal shows as an answer, and
@@ -2200,9 +2342,15 @@ class ConfigurationNamingTests(unittest.TestCase):
         # The 0.2.24 entries (2026-12-04) are staged the same way: the fixtures keep the 0.2.8
         # engines until a machine's own record moves to the new line, and the 0.2.8 entries are
         # the rollback target of that move, so all four stay registered and unreferenced here.
+        # strata-q4-117c554a849e is unreferenced for a fourth reason, and it is worth keeping the
+        # reasons apart: nothing here can reference it, because no model in this tree is a Qwen4
+        # GGUF. Its profile is staged on the machine that measured it, and it renders against this
+        # table the moment that machine's record carries the body. Until then the entry is an offer
+        # and not a launch, which is what this test is for -- so it is named, and retiring it is a
+        # decision rather than an oversight.
         rollback = {'strata-7695859aa13a', 'strata-296b59d2f73c',
                     'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
-                    'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c'}
+                    'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c', QWEN4}
         used = set()
         for name in DEFINITIONS:
             definition = read(machine.HOME / (name + '.json'))
