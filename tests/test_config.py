@@ -11,10 +11,10 @@ import machine
 from models import CODING, CODING_Q6K, EVERYDAY, STRATA_DAISY, STRATA_PAIR, STRATA_SOLO
 from runtime.system import atomic_json
 from runtime.config import (ALIAS_MAX, CONTAINER_CONTRACT, NAME_MAX, PROFILES_VERSION, REGISTRY_FILE,
-    ALIASES_VERSION, available_profiles, belongs_to_host, card_model, catalog_names, clean_alias,
-    configurations_for, host_display_name, host_name, is_exclusive, machine_registry, model_id,
-    models_of, nameable_models, default_name, default_profile, digest, display_name, engine_interface,
-    merge_settings, profile_body, profiles_home, read,
+    ALIASES_VERSION, ROUTER_CONTEXT_LIMIT, available_profiles, belongs_to_host, card_model,
+    catalog_names, clean_alias, configurations_for, host_display_name, host_name, is_exclusive,
+    machine_registry, model_id, models_of, nameable_models, default_name, default_profile, digest,
+    display_name, engine_interface, merge_settings, profile_body, profiles_home, read,
     power_plan, power_plan_for_name, power_plans, power_request, power_rung, read_aliases,
     power_set_cards, power_set_entry, power_set_name, power_set_request,
     read_power_sets, read_power_registry, render, resolve_profile, service_engine, service_key,
@@ -685,27 +685,31 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_context_ceiling_is_the_router_contract(self):
         # The ceiling is the coordinated number it shares with LLM Router's RESIDENT_CONTEXT_LIMIT:
-        # widening it is a two-repo release, and the router half shipped first (llm-router 0d9dc83,
-        # 2026-10-18) because publishing a catalog above a router's ceiling 503s every model route.
-        # The native window of the Qwen3.8 pack is 262,144; everything above it is rope scaling and
-        # the profile must state the ring (engine_rope_scaling refuses the rest at render).
-        from runtime.config import ROUTER_CONTEXT_LIMIT
-        self.assertEqual(ROUTER_CONTEXT_LIMIT, 524288)
+        # widening it is a two-repo release, and the router half ships first (llm-router 0d9dc83 on
+        # 2026-10-18, and the same order for 1,048,576) because publishing a catalog above a router's
+        # ceiling 503s every model route. The native window of the Qwen3.8 pack is 262,144 and
+        # everything above it is rope scaling a profile has to state a ring for; the Qwen4-35B-A3B
+        # pack is natively 1,048,576 with no scaling of its own, so this ceiling is a trained window
+        # and not a stretched one -- engine_rope_scaling still refuses a stretched window that states
+        # no ring, and never fires for this one.
+        self.assertEqual(ROUTER_CONTEXT_LIMIT, 1048576)
         with tempfile.TemporaryDirectory() as tmp:
             config, home, host = machine.tree(Path(tmp))
             path = home / 'qwen27b-q6k-pair.json'
             definition = read(path)
-            for tokens in (524289, 0, '524288'):
+            for tokens in (ROUTER_CONTEXT_LIMIT + 1, 0, str(ROUTER_CONTEXT_LIMIT)):
                 with self.subTest(tokens=tokens):
                     definition['context_tokens'] = tokens
                     path.write_text(json.dumps(definition))
-                    with self.assertRaisesRegex(RuntimeError, 'router contract: 1–524288 tokens'):
+                    with self.assertRaisesRegex(
+                            RuntimeError, f'router contract: 1–{ROUTER_CONTEXT_LIMIT} tokens'):
                         render(config, host, 'qwen27b-q6k-pair')
                     with self.assertRaisesRegex(RuntimeError, 'router contract'):
                         available_profiles(config, host)
-            definition['context_tokens'] = 524288
+            definition['context_tokens'] = ROUTER_CONTEXT_LIMIT
             path.write_text(json.dumps(definition))
-            self.assertEqual(render(config, host, 'qwen27b-q6k-pair')['catalog']['context_length'], 524288)
+            self.assertEqual(render(config, host, 'qwen27b-q6k-pair')['catalog']['context_length'],
+                ROUTER_CONTEXT_LIMIT)
 
     def test_invalid_repeated_arguments_or_missing_model_mount_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1021,7 +1025,9 @@ class RegistryTests(unittest.TestCase):
                 # launch -- it would drain onto two launches that each need the whole machine.
                 (SOLO, lambda definition: definition.update(models=[SOLO, EVERYDAY_FILE]),
                     'no other model can be loaded beside it'),
-                ('qwen27b-q8-pair', lambda definition: definition.update(context_tokens=524289), 'router contract')]:
+                ('qwen27b-q8-pair',
+                    lambda definition: definition.update(context_tokens=ROUTER_CONTEXT_LIMIT + 1),
+                    'router contract')]:
             with self.subTest(profile=name):
                 with self.assertRaisesRegex(RuntimeError, expected):
                     self.registry_with(name, mutate)
@@ -2167,7 +2173,10 @@ class AVariantIsOneLineApartFromItsOriginal(unittest.TestCase):
                     ('--rope-scale', '0', 'no positive [-][-]rope-scale'),
                     ('--rope-scale', '2.0.1', 'no positive [-][-]rope-scale'),
                     ('--yarn-orig-ctx', 'half', 'no positive [-][-]yarn-orig-ctx'),
-                    ('--yarn-orig-ctx', '524288', 'does not stretch')):
+                    # The ring this configuration was written onto is half the ceiling, so the value
+                    # that stops stretching is the ceiling itself -- stated from the constant so the
+                    # next widening moves this case with it instead of quietly becoming admissible.
+                    ('--yarn-orig-ctx', str(ROUTER_CONTEXT_LIMIT), 'does not stretch')):
                 with self.subTest(argument=argument, value=stated):
                     definition = json.loads(json.dumps(original))
                     definition['arguments'][argument] = stated

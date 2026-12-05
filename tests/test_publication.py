@@ -20,7 +20,7 @@ import urllib.error
 from unittest.mock import patch
 
 from models import STRATA_SOLO
-from runtime.config import read, render
+from runtime.config import ROUTER_CONTEXT_LIMIT, read, render
 from runtime.controller import Controller
 from runtime.system import atomic_json
 from test_controller import FakeSystem, vision_host
@@ -52,11 +52,17 @@ class Router:
     drain is per host. Deliberately simpler than the real reader, and just as unimpressed."""
 
     def __init__(self, declared=('local', 'rosalina'), default_host='rosalina',
-            kinds=('ollama', 'llama_cpp', 'strata')):
+            kinds=('ollama', 'llama_cpp', 'strata'), context_limit=None):
         self.base = REMOTE
         self.declared = list(declared)
         self.default_host = default_host
         self.kinds = list(kinds)
+        # The real reader bounds a published window by RESIDENT_CONTEXT_LIMIT and validates the
+        # catalog whole, per read, against it. Defaulted to the ceiling this controller publishes at
+        # so the guard only fires when a test pins the router lower -- which is the state a router
+        # that has not been repointed is still in, and the whole reason a ceiling change ships
+        # router-first.
+        self.context_limit = ROUTER_CONTEXT_LIMIT if context_limit is None else context_limit
         self.catalogs = {}       # host -> accepted document
         self.revisions = {}      # host -> revision of the accepted document
         self.drain = {}          # host -> reason
@@ -120,6 +126,17 @@ class Router:
         if declared is not None and declared != host:
             raise refusal(422, {'error': {'code': 'CATALOG_HOST_ID_MISMATCH',
                 'message': str(declared) + ' declared itself to ' + host}})
+        # Atomic per read: the document is admissible whole or not at all, and the ceiling is the
+        # router's own constant rather than this machine's opinion about it.
+        def within(value):
+            return isinstance(value, int) and 0 < value <= self.context_limit
+        over = [m['model'] for m in document['models'] if not within(m.get('context_length'))]
+        if 'context_length' in document and not within(document['context_length']):
+            over.append('catalog root')
+        if over:
+            raise refusal(503, {'error': {'code': 'INVALID_MODEL_CATALOG',
+                'message': 'context must be 1–' + str(self.context_limit) + ' tokens per request; '
+                    + 'over the ceiling: ' + ', '.join(over)}})
         revision = hashlib.sha256(json.dumps(document).encode()).hexdigest()
         self.catalogs[host] = document
         self.revisions[host] = revision
@@ -310,6 +327,64 @@ class PublisherTests(unittest.TestCase):
         self.assertIn('CATALOG_HOST_ID_MISMATCH',
             caught.exception.read().decode())
         self.assertNotIn('rosalina', self.router.catalogs, 'a mismatched identity was stored anyway')
+
+    def widen(self, catalog, tokens):
+        """The same catalog with every stated window moved to `tokens`, totals carried with it.
+
+        Widened here rather than re-rendered from a body: the rule under test is the router's, and
+        that this controller can state a 1,048,576 window at all is already proved by
+        `test_context_ceiling_is_the_router_contract` in test_config.py.
+        """
+        wide = copy.deepcopy(catalog)
+        slots = wide['models'][0]['max_active_requests']
+        for entry in wide['models']:
+            entry['context_length'] = tokens
+            entry['total_context_length'] = tokens * entry['max_active_requests']
+        wide['context_length'] = tokens
+        if 'total_context_length' in wide:
+            wide['total_context_length'] = tokens * slots
+        return wide
+
+    def test_a_catalog_wider_than_the_router_is_pinned_to_is_refused_whole(self):
+        # The ordering guard, and the reason a ceiling change is a two-repo release with an order
+        # rather than two one-line edits. RESIDENT_CONTEXT_LIMIT (llm-router src/model-catalog.js)
+        # and ROUTER_CONTEXT_LIMIT (runtime/config.py) are one number stated twice, and catalog
+        # validation is atomic per read: a 1,048,576 publication at a router still pinned to the
+        # previous 524,288 ceiling is a 503 INVALID_MODEL_CATALOG on *every* model route while
+        # /health stays green. The widening half of that hazard does not exist -- a router at the
+        # new ceiling serves the old 524,288 catalog without noticing -- which is what makes
+        # "router image first, controller second" safe to enforce, and this test is the record of
+        # what happens when it is not.
+        self.assertEqual(ROUTER_CONTEXT_LIMIT, 1048576)
+        # Remote-only, so the one router in the room is the one this test pins. With a local sink the
+        # controller verifies its own file before it pushes, and the refusal then arrives as the
+        # generic catalog-verification failure rather than the code an operator has to read off a
+        # failed switch -- and the local reader is not what is at risk here.
+        controller = self.build(host_changes={'router_state_dir': None})
+        controller.publish(self.bundle)
+        served = copy.deepcopy(self.published_document())
+        wide = self.widen(self.bundle['catalog'], ROUTER_CONTEXT_LIMIT)
+
+        # Pinned to the ceiling this controller widened *from*: the state of a router nobody has
+        # repointed yet. The refusal has to name the code, because that is what an operator reading
+        # a failed switch sees, and the catalog the router had already accepted has to survive it.
+        self.router.context_limit = 524288
+        with self.assertRaisesRegex(RuntimeError, 'INVALID_MODEL_CATALOG'):
+            controller.publish({**self.bundle, 'catalog': wide})
+        self.assertEqual(self.published_document(), served,
+            'a refused publication replaced the catalog the router was serving')
+        # Health never went red, which is exactly why this is found at publication and not by a
+        # client: the machine answers, and every model route 503s behind that green.
+        self.assertTrue(self.router.available)
+        self.assertEqual(self.router.handle('/runtime-state', {}, {}, 'GET')['runtime']['draining'],
+            False)
+
+        # The same document to the same controller once the router is widened: admissible, and the
+        # ceiling is what refused it and not the width.
+        self.router.context_limit = ROUTER_CONTEXT_LIMIT
+        controller.publish({**self.bundle, 'catalog': wide})
+        self.assertEqual(self.published_document()['models'][0]['context_length'],
+            ROUTER_CONTEXT_LIMIT)
 
     def test_both_sinks_get_the_same_document_and_the_file_goes_first(self):
         # Two sinks is a migration state and not a design: the same bytes go to the router that has

@@ -95,14 +95,19 @@ PAIR_GROUPS = ('daytime', 'nighttime')
 # nothing else loaded to share them.
 EXCLUSIVE_GROUP = 'all'
 GPU_UUID = r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
-# LLM Router's resident-catalog ceiling (RESIDENT_CONTEXT_LIMIT in the router's model-catalog.js;
-# llm-router 7235329 and later carried 262144, the native window of the Qwen3.8 models). The step to
-# 524,288 went out as a coordinated release on 2026-10-18 -- router first, then this controller --
-# because catalog validation is atomic per read: a 524,288 publication at a router still on 262144
-# 503s every model route until it is repointed. A window above 262,144 is rope scaling, and the
-# profile must state the ring it ships on (engine_rope_scaling); the measurements are in
-# docs/deployment.md. Older routers reject catalogs above 262144, and older still above 163840.
-ROUTER_CONTEXT_LIMIT = 524288
+# LLM Router's resident-catalog ceiling (RESIDENT_CONTEXT_LIMIT in the router's model-catalog.js).
+# The ladder: llm-router 7235329 and later carried 262144, the native window of the Qwen3.8 models;
+# 0d9dc83 doubled it to 524,288 on 2026-10-18; this revision carries 1,048,576, the native window of
+# the Qwen4-35B-A3B pack. Both steps went out as coordinated releases -- router image first, then
+# this controller, in that order and never the reverse -- because catalog validation is atomic per
+# read: a publication above a router's ceiling 503s every model route until that router is
+# repointed, while the widening half of the hazard does not exist, a wide router serving the old
+# catalog without noticing. A window above a model's *trained* one is rope scaling and the profile
+# must state the ring it ships on (engine_rope_scaling); Qwen4's trained window is this ceiling
+# itself and needs no scaling of its own, so a 1,048,576 profile states `--rope-scaling none` and
+# the yarn checks never fire. The measurements are in docs/deployment.md. Older routers reject
+# catalogs above 524288, and older still above 262144 and 163840.
+ROUTER_CONTEXT_LIMIT = 1048576
 
 
 def require_router_context(tokens):
