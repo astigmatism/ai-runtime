@@ -817,6 +817,12 @@
       "engine": "strata-q4-lite 0.1.74 (engine-component.json id strata-q4-lite, build_id release-0.1.74-cuda13-13.0, entrypoint strata, min_driver nvidia 580.65, archs sm_75/sm_86/sm_89/sm_120). Both of its programs hash-verify against the component manifest inside the image: strata 9344fa71408e8468d76175f361d34388faf21bd3722c4a7852d114141c12d068 (245,447,536 B), strata-vision 5af5fe11716dc689d23a6054e707f4006f68c74e87ca99dd596eaa89c5927a08. The same tarball is on this host, sha256-pinned at ops/reports/20261204-strata-0.2.24-upgrade/qwen4-prep/packages.sha256 (5247077894851509c3d8f2cb44f4d67a7bcdf780b5cd0050cf767868f6090ebd).",
       "model": "Qwen4-35B-A3B, family qwen4-35b-a3b, arch qwen4exp_q4_lite, run-config tag qwen4-35b-a3b- (strata_control/qwen4_family.py). The Unsloth GGUF builds are the ones this runtime uses: UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, native context 1,048,576 with no YaRN and no rope flags. setup.py installs the model's own derived state at first start -- the 40-block trunk view, the expert pack and the MTP runtime drafter -- from shard 1 plus the shared PLE shard, so the container path needs no manual conversion step.",
       "vision": "OFF on the first profile, deliberately. Upstream 0.2.27 records that the Qwen4 UD GGUF builds stop at load with the picture reader enabled (its own note: untick Read pictures for the UD builds for now), so this entry is registered for a text-only profile; the dedicated encoder card and the VISION_DEVICE rule of strata-vision-70ac2f24647c are that entry's business, not this one's. mmproj-BF16.gguf is staged on the host so enabling it later is a profile edit and not a download.",
+      "provisioning": {
+        "workspace_target": "/data",
+        "ready_files": [
+          "config/strata-*.json"
+        ]
+      },
       "reasoning_close_retry": {
         "image_id": "sha256:9173e4028e1bd7b0f20d1aebb990f1b3beefff87f7396d1b7e3e69bc999da62c",
         "why": "Verified deployment adapter writes the upstream-supported JSON boolean. Absence and off clear stale settings. The receipt is about the adapter, and the adapter is the same bytes: /opt/strata/docker-entrypoint.sh in this image is sha256:86484b4a07ed39ca2e6df460eaa601d65218193b82c452f8342275cc8d60b6e2, identical to the 0.2.24 image the two existing receipts point at and to runtime/overlay/strata-vision-entrypoint.sh in the production checkout (verified 2026-12-04)."

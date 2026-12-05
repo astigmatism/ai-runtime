@@ -1489,7 +1489,7 @@ class EnvironmentEngineTests(unittest.TestCase):
         self.assertEqual(engine['environment']['--vision-device'], 'VISION_DEVICE')
 
     def test_the_qwen4_engine_is_pinned_to_the_image_this_host_built(self):
-        """The identity of the 0.2.27 entry, and the two things about it that are not boilerplate.
+        """The identity of the 0.2.27 entry, and the fields about it that are not boilerplate.
 
         Everything below was read off the candidate on the host that built it on 2026-12-04
         (ops/reports/20261204-qwen4-35b-a3b/RECEIPT.md). The revision is the commit `v0.2.27` points
@@ -1531,7 +1531,36 @@ class EnvironmentEngineTests(unittest.TestCase):
         self.assertIs(defaults['read_only'], False)
         self.assertEqual(defaults['healthcheck']['start_period'], '3600s')
         self.assertEqual(defaults['healthcheck']['retries'], 8)
-        # The two statements that make this entry what it is.
+        # The first-start contract, present and shaped. `controller.provisioning()` is the only reader
+        # of this key, and it is what lets the switch tell the build from the load: without it there is
+        # no preparation, and the readiness window has to cover writing ~20 GB of derived state *and*
+        # loading it after the drain. That is the shape of the switch this house measured failing on
+        # 2026-10-12 -- container up, the whole window spent inside the engine's first-boot work, never
+        # reaching /health, abandoned with the router drained (docs/deployment.md, "The switch prepares
+        # the trial itself") -- and the measurement beside it is why the split goes this way and not
+        # the other: the build runs beside a loaded model in under ten minutes with that model at
+        # 0.003 s against its own 0.002 s baseline and never unhealthy, while the warm phase refuses
+        # outright while anything is serving. Checked as shape rather than re-rendered, because the
+        # switch half is exercised by the provisioning and restoration suites.
+        provision = engine['provisioning']
+        self.assertEqual(provision['workspace_target'], '/data')
+        self.assertEqual(provision['ready_files'], ['config/strata-*.json'])
+        # And the marker has to be the file this model actually finishes with. setup.py names it after
+        # the family (`qwen4_family.FAMILY`), so a literal for another family's workspace is the older
+        # lesson in runtime/provision.ready_files: a marker that quietly stops matching waits forever
+        # for a build that already happened.
+        from runtime.provision import matching, ready_files
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            written = workspace / 'config' / 'strata-qwen4-35b-a3b-ud_iq4_xs.json'
+            written.parent.mkdir()
+            self.assertEqual(matching(ready_files(workspace, provision)), [],
+                'an empty Qwen4 workspace must not read as built')
+            written.write_text('{}')
+            self.assertEqual([Path(found).name for found in matching(ready_files(workspace, provision))],
+                ['strata-qwen4-35b-a3b-ud_iq4_xs.json'])
+        # The two statements that decide this entry and not its neighbour: the encoder device it does
+        # not offer, and a receipt tied to its own image id.
         self.assertEqual(engine['environment']['--vision'], 'VISION')
         self.assertNotIn('--vision-device', engine['environment'],
             QWEN4 + ' gained an encoder device: on a host that states a vision_gpu_id the renderer '
