@@ -115,10 +115,12 @@ ENGINES = read(ROOT / 'config/shared.json')['engines']
 # types, --fit, the host-RAM prompt cache budget) are not published for it.
 SOLO = 'flash-next-strata-solo-thinking-recovery'
 RECOVERY = SOLO
-# The Strata 0.2.27 engine registered on 2026-12-04 for Qwen4-35B-A3B, and the only engine entry in
-# this house that maps --vision without mapping --vision-device. No configuration of this fixture
-# machine runs it yet -- the profile that does is staged on the machine that measured it -- so these
-# tests reach it the way a machine moves to it: a body whose `engine` line names it.
+# The Strata 0.2.27 engine registered on 2026-12-04 for Qwen4-35B-A3B. It carried the --vision
+# mapping alone until 2026-12-06, when it gained the --vision-device line the two 0.2.24 vision
+# entries carry, so a host that names a shared vision GPU can place its encoder card for Qwen4
+# profiles instead of leaving the card unclaimed. No configuration of this fixture machine runs it
+# yet -- the profile that does is staged on the machine that measured it -- so these tests reach it
+# the way a machine moves to it: a body whose `engine` line names it.
 QWEN4 = 'strata-q4-117c554a849e'
 # The deployment adapter the entry's reasoning_close_retry receipt vouches for. It is not a claim
 # about the engine inside the image; it is a claim about this file, so it is checked against it.
@@ -1112,7 +1114,13 @@ class EnvironmentEngineTests(unittest.TestCase):
         self.assertEqual(int(service['environment']['VISION_DEVICE']), len(text))
 
     def test_a_host_with_no_shared_vision_gpu_renders_the_text_only_model_it_was(self):
-        """host.json is the switch, and the profile is the same file whichever way it is set."""
+        """host.json is the switch, and the profile is the same file whichever way it is set.
+
+        Since 2026-12-06 this has to hold for the Qwen4 entry too, and the extension is the point:
+        that entry now maps --vision-device, and a mapping is the engine's declaration, not a
+        request. A host that names no vision GPU lends no card on that entry exactly as on the
+        others -- the mapping is what makes the card placeable, not what places it.
+        """
         definition = read(machine.HOME / (SOLO + '.json'))
         service = render(ROOT / 'config', BASELINE['host'], SOLO)['compose']['services'][STRATA_SOLO]
         self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
@@ -1123,6 +1131,26 @@ class EnvironmentEngineTests(unittest.TestCase):
         entry = render(ROOT / 'config', BASELINE['host'], SOLO)['catalog']['models'][0]
         self.assertEqual(entry['mmproj_offload'], 'none')
         self.assertNotIn('vision_gpu_uuid', entry)
+        # And the same on the entry that now carries the device mapping: no card is lent by the
+        # mapping alone, and the catalog publishes the text-only render it was. The tree's host is
+        # the baseline host -- it names no vision GPU, which is the whole of the switch.
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, host = machine.tree(Path(tmp))
+            self.assertIsNone(host.get('vision_gpu_id'))
+            path = home / (SOLO + '.json')
+            body = read(path)
+            body['engine'] = QWEN4
+            path.write_text(json.dumps(body))
+            bundle = render(config, host, SOLO)
+            service = bundle['compose']['services'][STRATA_SOLO]
+            entry = bundle['catalog']['models'][0]
+            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
+            self.assertEqual(service['environment']['VISION'], 'no')
+            self.assertNotIn('VISION_DEVICE', service['environment'])
+            self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                text_gpus(host, body))
+            self.assertEqual(entry['mmproj_offload'], 'none')
+            self.assertNotIn('vision_gpu_uuid', entry)
 
     def test_the_sampling_preset_the_profile_states_is_the_variable_the_image_reads(self):
         # The engine's own default is greedy and its setup never writes the sampling block, so the
@@ -1267,22 +1295,22 @@ class EnvironmentEngineTests(unittest.TestCase):
                 len(service['deploy']['resources']['reservations']['devices'][0]['device_ids']), 4)
             self.assertEqual(bundle['catalog']['models'][0]['input_modalities'], ['text'])
 
-    def test_an_entry_that_maps_no_encoder_device_is_lent_no_card(self):
-        """The engine's map is the only thing that asks for the shared vision GPU, not host.json.
+    def test_the_qwen4_entry_maps_the_encoder_device_and_is_lent_the_shared_card(self):
+        """The 2026-12-06 edit, rendered: the mapping is the whole difference, and it points this way.
 
-        `strata-q4-117c554a849e` (Strata 0.2.27, 2026-12-04) maps `--vision` and every argument its
-        profile states, and leaves `--vision-device` out on purpose: upstream records that the Qwen4
-        UD GGUF builds stop at load with the picture reader enabled, so the first profile of that
-        model is text-only. On this host a profile cannot make that refusal by writing `--vision no`,
-        because the moment an entry maps the device the renderer takes over the question -- it flips
-        `--vision` to yes and publishes the image modalities, the encoder card and the GPU mmproj
-        offload whatever the body says (engine_vision_gpu, docs/shared-vision.md). The way this entry
-        says no is by offering no device to place. Pinned because the tempting simplification is to
-        derive the reservation from `host.vision_gpu_id` alone, and that reading hands this container
-        a fifth card for an encoder its run config does not run: the entry point then refuses the
-        boot -- "the container states a card for an encoder vision is told not to run",
-        runtime/overlay/strata-vision-entrypoint.sh -- after the switch has already spent the drain on
-        the model this configuration replaces.
+        `strata-q4-117c554a849e` (Strata 0.2.27, 2026-12-04) was registered without a
+        `--vision-device` mapping because upstream records that the Qwen4 UD GGUF builds stop at
+        load with the picture reader enabled. The operator's intent is one shared vision GPU serving
+        both models and host.json already declares the card, so the entry gained the line its two
+        sibling entries carry. What that line buys is the renderer's contract, and the contract is
+        what this test pins: the mapping is the engine's declaration, and once it exists the
+        renderer places the encoder whatever the profile states -- the body here states the text-only
+        default `--vision no` and the rendering says yes (engine_vision_gpu, docs/shared-vision.md).
+        Whether the strata-q4-lite 0.1.74 shape still stops at load with the reader on is the host's
+        open question, answered by a boot on the machine that measured it and not by this table. The
+        entry point's old refusal -- a container handed a card for an encoder it is told not to run --
+        cannot happen while the mapping is the thing that hands it, because the same renderer that
+        hands the card is the one that says yes.
         """
         with tempfile.TemporaryDirectory() as tmp:
             config, home, host = machine.tree(Path(tmp))
@@ -1296,38 +1324,66 @@ class EnvironmentEngineTests(unittest.TestCase):
             bundle = render(config, host, SOLO)
             service = bundle['compose']['services'][STRATA_SOLO]
             entry = bundle['catalog']['models'][0]
-            # Four cards in the container, all four of them the language model's, and the picture
-            # reader off in the one variable the image reads.
-            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
-            self.assertEqual(service['environment']['VISION'], 'no')
-            self.assertNotIn('VISION_DEVICE', service['environment'])
+            # Five cards in the container, four of them the language model's, and the encoder placed
+            # on the fifth: the profile states --vision no and the renderer overrides it, and the
+            # device is the container's own index after the text cards, not a host integer.
+            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3,4')
+            self.assertEqual((service['environment']['VISION'],
+                service['environment']['VISION_DEVICE']), ('yes', '4'))
+            self.assertEqual(service['environment']['GPUS'], '0,1,2,3')
             self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
-                text)
-            # And the catalog publishes what the container can actually do, not what the body of the
-            # configuration it was copied from promised: that body declares images, and a card the
-            # container cannot name would have made the promise a lie the router routes on.
-            self.assertEqual(entry['input_modalities'], ['text'])
-            self.assertIs(entry['capability_profile']['vision'], False)
-            self.assertEqual(entry['mmproj_offload'], 'none')
-            for key in ('vision_gpu_uuid', 'vision_device', 'vision_gpu_shared', 'cuda_visible_devices'):
-                self.assertNotIn(key, entry)
-            # One line of one engine's map is the whole difference. The same body on the same host, on
-            # the 0.2.24 entry that does map the device, is the row above plus the encoder: five cards,
-            # CUDA4 for the reader, and images in the catalog. If those two renderings ever agree, it
-            # is the reservation that moved and not the engine.
-            definition['engine'] = 'strata-vision-70ac2f24647c'
+                [*text, VISION])
+            # And the catalog publishes the encoder the container was given, not the body's promise:
+            # the image modalities, the card by UUID and by the index it was placed at, and the GPU
+            # mmproj offload. An exclusive configuration shares the card with nothing.
+            self.assertEqual(entry['input_modalities'], ['text', 'image'])
+            self.assertIs(entry['capability_profile']['vision'], True)
+            self.assertEqual(entry['mmproj_offload'], 'gpu')
+            self.assertEqual(entry['vision_gpu_uuid'], VISION)
+            self.assertEqual(entry['vision_device'], 'CUDA4')
+            self.assertFalse(entry['vision_gpu_shared'])
+            self.assertEqual(entry['cuda_visible_devices'], '0,1,2,3,4')
+            # One line of one engine's map is still the whole difference. The same body on the same
+            # host, on the text-only entry that still maps no device, is the text-only render: four
+            # cards, the picture reader off, and the catalog without the encoder. The statements the
+            # entry point writes refuse on that entry, so they come out of the body with it.
+            definition['engine'] = 'strata-296b59d2f73c'
+            for flag in ('--sampling', '--tool-call-recovery', '--conversation-cache-mib',
+                         '--conversation-cache-min-free-mib', '--ple-gguf'):
+                definition['arguments'].pop(flag)
+                definition['argument_order'].remove(flag)
             path.write_text(json.dumps(definition))
             bundle = render(config, host, SOLO)
             service = bundle['compose']['services'][STRATA_SOLO]
             entry = bundle['catalog']['models'][0]
-            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3,4')
-            self.assertEqual((service['environment']['VISION'],
-                service['environment']['VISION_DEVICE']), ('yes', '4'))
-            self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
-                [*text, VISION])
-            self.assertEqual(entry['input_modalities'], ['text', 'image'])
-            self.assertIs(entry['capability_profile']['vision'], True)
-            self.assertEqual(entry['mmproj_offload'], 'gpu')
+            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
+            self.assertEqual(service['environment']['VISION'], 'no')
+            self.assertNotIn('VISION_DEVICE', service['environment'])
+            self.assertEqual(entry['input_modalities'], ['text'])
+            self.assertIs(entry['capability_profile']['vision'], False)
+            self.assertEqual(entry['mmproj_offload'], 'none')
+            self.assertNotIn('vision_gpu_uuid', entry)
+
+    def test_an_entry_that_maps_the_device_without_vision_is_refused_at_render(self):
+        # The require behind the mapping's other half (engine_vision_gpu): an engine that can be told
+        # which card its encoder runs on but never told to start one is a card with no question to
+        # answer. No entry in this table is in that state -- every entry maps both or neither -- so
+        # the state is reached by editing the table, which is where a future entry lands if it copies
+        # half of the line.
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, host = machine.tree(Path(tmp))
+            path = config / 'shared.json'
+            shared = read(path)
+            shared['engines'][QWEN4]['environment'].pop('--vision')
+            path.write_text(json.dumps(shared))
+            path = home / (SOLO + '.json')
+            body = read(path)
+            body['engine'] = QWEN4
+            body['arguments'].pop('--vision')
+            body['argument_order'].remove('--vision')
+            path.write_text(json.dumps(body))
+            with self.assertRaisesRegex(RuntimeError, 'maps --vision-device but not --vision'):
+                render(config, vision_host(host), SOLO)
 
     def test_the_rope_statements_refuse_on_the_image_without_the_entry_point(self):
 
@@ -1565,14 +1621,14 @@ class EnvironmentEngineTests(unittest.TestCase):
             written.write_text('{}')
             self.assertEqual([Path(found).name for found in matching(ready_files(workspace, provision))],
                 ['strata-qwen4-35b-a3b-ud_iq4_xs.json'])
-        # The two statements that decide this entry and not its neighbour: the encoder device it does
-        # not offer, and a receipt tied to its own image id.
+        # The two statements that decide this entry and not its neighbour: the encoder device mapping
+        # it carries, and a receipt tied to its own image id.
         self.assertEqual(engine['environment']['--vision'], 'VISION')
-        self.assertNotIn('--vision-device', engine['environment'],
-            QWEN4 + ' gained an encoder device: on a host that states a vision_gpu_id the renderer '
-            'turns the picture reader on regardless of the profile, and the Qwen4 UD builds stop at '
-            'load with it enabled -- see '
-            'test_an_entry_that_maps_no_encoder_device_is_lent_no_card')
+        self.assertEqual(engine['environment']['--vision-device'], 'VISION_DEVICE',
+            QWEN4 + ' lost its encoder device: the mapping is what lets a host that states a '
+            'vision_gpu_id place the shared card for a Qwen4 profile, and once it exists the '
+            'renderer turns the picture reader on regardless of the profile -- see '
+            'test_the_qwen4_entry_maps_the_encoder_device_and_is_lent_the_shared_card')
         # The reasoning-stop receipt, which config.engine_reasoning_close_retry demands in order to
         # let a profile state the switch at all: it is tied to the image id, and what it vouches for is
         # the deployment adapter. So the hash it names is checked against the file the adapter is
