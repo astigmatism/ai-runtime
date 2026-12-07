@@ -955,6 +955,61 @@ finished. Both readings come from the same boot lines described above, and both 
 the probe reads: a probe that looks fine and a quant that then moves the coverage line are both results,
 and the one outcome that teaches nothing is a quant skipped because the probe "obviously" had to be fine.
 
+## The Qwen4-35B-A3B engine line (strata-q4-e654c31512de)
+
+The Qwen4-35B-A3B pack (family `qwen4-35b-a3b`, arch `qwen4exp_q4_lite`) is served by the
+`q4_lite` shape of the Strata engine and not by the Flash-Next line above: the image carries the
+generic 0.1.73 engine under `components/engine/` and, under `components/shapes/q4_lite/`, the
+same engine program compiled with `-DSTRATA_GEOMETRY=q4_lite`, and the terminal selects the shape
+by the model's family, so `components/engine/` still holds exactly one directory. This line was
+recorded only in `ops/reports/` until this entry indexed it; the deployment record for the move
+below is `ops/reports/20261207-strata-0.2.28-upgrade/RECEIPT.md`, and the Qwen4-35B-A3B
+deployment that preceded it is `ops/reports/20261204-qwen4-35b-a3b/`.
+
+- **Engine `strata-q4-e654c31512de`** (line in service, 2026-12-07): Strata `v0.2.28` at
+  `e654c31512de7dce66cd767c210ffb28d8e26fb9`, the commit the `v0.2.28` tag object points at,
+  image `local/strata:0.2.28-cuda13-runtime` (`14b7d706…`), built on the host that runs the model
+  over the immutable `ghcr.io/niko1221/strata:0.2.28-cuda13` base (manifest/repo digest
+  `f39099f5…` -- the same semantics the 0.2.27 entry's base digest carries, and not the OCI
+  config digest; `latest-cuda13` resolves to it, so 0.2.28 is the current CUDA line). The
+  deployment adapter is the house overlay reused verbatim -- byte-identical to the 0.2.27 line,
+  entry point sha256 `86484b4a…` -- so the `reasoning_close_retry` receipt is the same receipt,
+  and the controller's pinned-identity gate is satisfied by the adapter's own hash and the
+  image's `revision` label rather than by the per-build id.
+- **What 0.1.75.1 carries.** The shape component is `strata-q4-lite` **0.1.75.1** (build_id
+  `release-0.1.75.1-cuda13-13.0`, `min_driver.nvidia 580.65`, archs sm_75/86/89/120), which is
+  what loads the Qwen4 GGUF. The Unsloth ladder grows from three names to six -- UD-Q4_K_XL,
+  UD-IQ4_XS, UD-IQ3_XXS, UD-Q5_K_XL, UD-Q6_K_XL, UD-Q8_K_XL -- and `ENGINE_FEATURE_MIN` gates
+  `parallel`, `ram_reserve`, `context_1m` and **vision** at 0.1.75: the standalone q4-lite reads
+  pictures via `--vision Vision.strata`, and the upstream 0.2.27 record that the Qwen4 UD GGUF
+  builds stop at load with the picture reader enabled is superseded -- on 2026-12-07 both live
+  profiles booted with the reader on against the 0.1.75.1 shape and answered image prompts on
+  the shared 3060 Ti on the direct and the router path alike. The projector requirement is
+  unchanged: `mmproj-BF16.gguf` must be mounted beside the shards as a profile artifact, because
+  `setup.py` looks for it in `GGUF_DIR` before Hugging Face. The derived artifacts (the 40-block
+  trunk view, the expert pack, the MTP runtime drafter) were produced under 0.1.74 and load
+  unchanged under 0.1.75.1. Native context reaches 1,048,576 on the `.strata` tiers;
+  `CONTEXTS_STRATA` still caps the GGUF ladder at 524,288, and both live profiles stay at
+  262,144 / 524,288. The higher quants are an engine-level admission, not a fit: the VRAM fit
+  for UD-Q5/Q6/Q8 on the 3090+4080 pair needs separate measurement before the operator acts on
+  it.
+- **Migration, and the retention window it leaves.**
+
+| Change | Reach | Why it is here | What it costs |
+| --- | --- | --- | --- |
+| engine `strata-q4-117c554a849e` → `strata-q4-e654c31512de` | new engine entry | strata-q4-lite 0.1.74 → 0.1.75.1 on the same generic 0.1.73 engine and the same adapter bytes: the picture reader's stop-at-load record is superseded and the quant ladder grows from three names to six | new image entry and digests, a fresh provisioning receipt (keyed on image id, so it self-invalidates), a warm boot |
+
+  The 0.2.27 entry `strata-q4-117c554a849e` is **not replaced**: it stays registered as the
+  rollback target until the 0.2.28 entry has completed one full switch cycle including a
+  rehearsed rollback -- done 2026-12-07 -- and **no later than 2026-12-21** (14 days after both
+  profiles are re-pinned and verified). Then the 0.2.27 registry row goes and
+  `local/strata:0.2.27-cuda13-runtime` (id `9173e4028e1b`; the alias tag `…-q4a` points at the
+  same id) is removed **by name**, never by a blanket prune. The new tag is referenced only by
+  the new registry row and the two Qwen4 profiles. Until the row is deployed the controller
+  reports report-only drift (`ready: false`, `differences: ["image"]`) and nothing auto-reverts;
+  a controller `apply` before deployment would render 0.2.27, which is why the profile re-pin
+  waits for it.
+
 ## Speculative decoding experiments
 
 

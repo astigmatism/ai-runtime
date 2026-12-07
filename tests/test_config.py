@@ -115,13 +115,19 @@ ENGINES = read(ROOT / 'config/shared.json')['engines']
 # types, --fit, the host-RAM prompt cache budget) are not published for it.
 SOLO = 'flash-next-strata-solo-thinking-recovery'
 RECOVERY = SOLO
-# The Strata 0.2.27 engine registered on 2026-12-04 for Qwen4-35B-A3B. It carried the --vision
-# mapping alone until 2026-12-06, when it gained the --vision-device line the two 0.2.24 vision
+# The Qwen4-35B-A3B engine line, both ends of it. `strata-q4-e654c31512de` (Strata 0.2.28,
+# strata-q4-lite 0.1.75.1) is the line in service since 2026-12-07. `strata-q4-117c554a849e`
+# (Strata 0.2.27, strata-q4-lite 0.1.74, registered 2026-12-04) is the rollback target of that
+# move and stays registered until the retention window closes -- one full switch cycle including
+# a rehearsed rollback, done 2026-12-07, and no later than 2026-12-21
+# (ops/reports/20261207-strata-0.2.28-upgrade/RECEIPT.md, section 7) -- so retiring either one is
+# a decision and not an oversight. Both carry the --vision-device mapping the two 0.2.24 vision
 # entries carry, so a host that names a shared vision GPU can place its encoder card for Qwen4
-# profiles instead of leaving the card unclaimed. No configuration of this fixture machine runs it
-# yet -- the profile that does is staged on the machine that measured it -- so these tests reach it
-# the way a machine moves to it: a body whose `engine` line names it.
-QWEN4 = 'strata-q4-117c554a849e'
+# profiles instead of leaving the card unclaimed. No configuration of this fixture machine runs
+# either yet -- the profiles that do are staged on the machine that measured it -- so these tests
+# reach them the way a machine moves to them: a body whose `engine` line names it.
+QWEN4 = 'strata-q4-e654c31512de'
+QWEN4_ROLLBACK = 'strata-q4-117c554a849e'
 # The deployment adapter the entry's reasoning_close_retry receipt vouches for. It is not a claim
 # about the engine inside the image; it is a claim about this file, so it is checked against it.
 QWEN4_ADAPTER_SHA256 = '86484b4a07ed39ca2e6df460eaa601d65218193b82c452f8342275cc8d60b6e2'
@@ -615,12 +621,18 @@ class ConfigurationTests(unittest.TestCase):
         # host recorded for 0.2.25 -- and 0.2.27 is what latest-cuda13 points at. The addition is inert
         # for what is running: the two 0.2.24 entries keep serving Qwen3.8 Flash-Next and stay the
         # rollback, and a configuration this host has live renders identically with and without it.
+        # A tenth, 2026-12-07: strata-q4-e654c31512de, the Strata 0.2.28 cuda13 line -- the Qwen4
+        # shape component strata-q4-lite moves 0.1.74 -> 0.1.75.1 on the same generic 0.1.73 engine
+        # and the same deployment adapter bytes (entry point sha256 86484b4a..., unchanged from the
+        # 0.2.27 line), measured on the host that runs the model before the row was written here.
+        # The ninth is not replaced: it stays registered as the rollback target of the move until
+        # the retention window closes, which is the same staging the 0.2.8 entries carry.
         self.assertEqual(set(engines), {'qwen38-dual-836d571',
                                         'strata-7695859aa13a', 'strata-296b59d2f73c',
                                         'strata-vision-296b59d2f73c', 'strata-sm75-296b59d2f73c',
                                         'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
                                         'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c',
-                                        QWEN4})
+                                        QWEN4, QWEN4_ROLLBACK})
         engine = engines['qwen38-dual-836d571']
         self.assertEqual(engine['revision'], '836d57176dc699a726c55418e4f96b8ca628e1bf')
         self.assertEqual(engine['tag'], 'local/llama.cpp:qwen38-dual-836d57176dc6')
@@ -1298,19 +1310,21 @@ class EnvironmentEngineTests(unittest.TestCase):
     def test_the_qwen4_entry_maps_the_encoder_device_and_is_lent_the_shared_card(self):
         """The 2026-12-06 edit, rendered: the mapping is the whole difference, and it points this way.
 
-        `strata-q4-117c554a849e` (Strata 0.2.27, 2026-12-04) was registered without a
+        `strata-q4-117c554a849e` (Strata 0.2.27, registered 2026-12-04) was registered without a
         `--vision-device` mapping because upstream records that the Qwen4 UD GGUF builds stop at
         load with the picture reader enabled. The operator's intent is one shared vision GPU serving
         both models and host.json already declares the card, so the entry gained the line its two
-        sibling entries carry. What that line buys is the renderer's contract, and the contract is
-        what this test pins: the mapping is the engine's declaration, and once it exists the
-        renderer places the encoder whatever the profile states -- the body here states the text-only
+        sibling entries carry on 2026-12-06, and the 0.2.28 entry `strata-q4-e654c31512de` carries
+        the same line. What that line buys is the renderer's contract, and the contract is what
+        this test pins: the mapping is the engine's declaration, and once it exists the renderer
+        places the encoder whatever the profile states -- the body here states the text-only
         default `--vision no` and the rendering says yes (engine_vision_gpu, docs/shared-vision.md).
-        Whether the strata-q4-lite 0.1.74 shape still stops at load with the reader on is the host's
-        open question, answered by a boot on the machine that measured it and not by this table. The
-        entry point's old refusal -- a container handed a card for an encoder it is told not to run --
-        cannot happen while the mapping is the thing that hands it, because the same renderer that
-        hands the card is the one that says yes.
+        The upstream stop-at-load record is superseded on the shape this entry serves: on
+        2026-12-07 both live profiles booted with the reader on against strata-q4-lite 0.1.75.1
+        and answered image prompts on the direct and the router path alike (RECEIPT.md, section 4).
+        The entry point's old refusal -- a container handed a card for an encoder it is told not to
+        run -- cannot happen while the mapping is the thing that hands it, because the same
+        renderer that hands the card is the one that says yes.
         """
         with tempfile.TemporaryDirectory() as tmp:
             config, home, host = machine.tree(Path(tmp))
@@ -1551,19 +1565,20 @@ class EnvironmentEngineTests(unittest.TestCase):
         self.assertEqual(engine['environment']['--vision-device'], 'VISION_DEVICE')
 
     def test_the_qwen4_engine_is_pinned_to_the_image_this_host_built(self):
-        """The identity of the 0.2.27 entry, and the fields about it that are not boilerplate.
+        """The identity of the 0.2.28 entry, and the fields about it that are not boilerplate.
 
-        Everything below was read off the candidate on the host that built it on 2026-12-04
-        (ops/reports/20261204-qwen4-35b-a3b/RECEIPT.md). The revision is the commit `v0.2.27` points
-        at; the base is the immutable `0.2.27-cuda13` release image, which is what `latest-cuda13`
-        names, because Qwen4 support shipped in 0.2.26 and 0.2.26-cuda13 was never published -- the
-        same registry gap this host recorded for 0.2.25-cuda13 during the 0.2.24 upgrade, and the
-        reason the pin is a 0.2.27 and not a 0.2.26.
+        Everything below was read off the candidate on the host that built it on 2026-12-07
+        (ops/reports/20261207-strata-0.2.28-upgrade/RECEIPT.md). The revision is the commit the
+        `v0.2.28` tag object points at; the base is the immutable `0.2.28-cuda13` release image,
+        which is what `latest-cuda13` names, so 0.2.28 is the current CUDA line. The 0.2.27 entry
+        it moves from is not replaced by the move: it stays registered as the rollback target
+        until the retention window closes, and the last block below states that it is still pinned
+        to its own image -- retiring either entry is a decision, and this is what makes it one.
         """
         engine = ENGINES[QWEN4]
-        self.assertEqual(engine['tag'], 'local/strata:0.2.27-cuda13-runtime')
-        self.assertEqual(engine['revision'], '117c554a849ee34b46be7055de552d32fb1aa2b1')
-        self.assertEqual(engine['release'], 'v0.2.27')
+        self.assertEqual(engine['tag'], 'local/strata:0.2.28-cuda13-runtime')
+        self.assertEqual(engine['revision'], 'e654c31512de7dce66cd767c210ffb28d8e26fb9')
+        self.assertEqual(engine['release'], 'v0.2.28')
         self.assertEqual(engine['repository'], 'https://github.com/Niko1221/Strata')
         # The id is this box's build of the deployment adapter over that base, and BuildKit attaches a
         # per-build attestation, so it is a receipt for one build rather than a reproducible digest of
@@ -1571,12 +1586,14 @@ class EnvironmentEngineTests(unittest.TestCase):
         # before the first start, never remembered from an older build. What identifies the content is
         # the adapter's own sha256, verified inside the image and asserted below against this checkout.
         self.assertEqual(engine['image_id'],
-            'sha256:9173e4028e1bd7b0f20d1aebb990f1b3beefff87f7396d1b7e3e69bc999da62c')
+            'sha256:14b7d7068134559477c301a8af37d621faa2c1b768e2d086dacb13c13a5800b1')
+        # The manifest/repo digest of the upstream base, the same semantics the 0.2.27 entry's base
+        # digest carries -- not the OCI config digest.
         self.assertEqual(engine['build_base_digest'], engine['runtime_base_digest'])
         self.assertEqual(engine['build_base_digest'],
-            'sha256:4a887b3c4c39554aa92cea5318de58a15acd87a6743bdb59e5d4733d072ccf34')
+            'sha256:f39099f531b2ee7be4f441a8db774a31dad02d5ab84b71de331f82128d402951')
         # sm_86 and sm_89 are this box; sm_75 and sm_120 are the other machines' cards, the same set
-        # the 0.2.24 line carries.
+        # the 0.2.27 entry carries and the set the 0.1.75.1 shape manifest states.
         self.assertEqual(engine['cuda_architectures'], ['75', '86', '89', '120'])
         self.assertEqual(engine['interface'], 'environment')
         self.assertTrue(engine['runs_as_image_user'])
@@ -1637,8 +1654,19 @@ class EnvironmentEngineTests(unittest.TestCase):
         adapter = (ROOT / 'runtime' / 'overlay' / 'strata-vision-entrypoint.sh').read_bytes()
         self.assertEqual(hashlib.sha256(adapter).hexdigest(), QWEN4_ADAPTER_SHA256,
             'the deployment adapter changed; the reasoning_close_retry receipt of ' + QWEN4 +
-            ' (and of the two 0.2.24 entries) vouches for these bytes')
+            ' (and of the 0.2.27 entry and the two 0.2.24 entries) vouches for these bytes')
         self.assertIn(QWEN4_ADAPTER_SHA256, engine['reasoning_close_retry']['why'])
+        # And the rollback, still pinned to its own image. The move keeps both ends registered
+        # until the retention window closes, so the 0.2.27 entry is asserted here too: same
+        # adapter bytes, different base, and deleting either entry has to pass through a test.
+        rollback = ENGINES[QWEN4_ROLLBACK]
+        self.assertEqual(rollback['tag'], 'local/strata:0.2.27-cuda13-runtime')
+        self.assertEqual(rollback['revision'], '117c554a849ee34b46be7055de552d32fb1aa2b1')
+        self.assertEqual(rollback['release'], 'v0.2.27')
+        self.assertEqual(rollback['image_id'],
+            'sha256:9173e4028e1bd7b0f20d1aebb990f1b3beefff87f7396d1b7e3e69bc999da62c')
+        self.assertEqual(rollback['build_base_digest'],
+            'sha256:4a887b3c4c39554aa92cea5318de58a15acd87a6743bdb59e5d4733d072ccf34')
 
     def test_a_new_lever_ships_with_its_measurement_and_its_instrument(self):
         # A configuration that states a hypothesis is a question the portal shows as an answer, and
@@ -2436,15 +2464,18 @@ class ConfigurationNamingTests(unittest.TestCase):
         # The 0.2.24 entries (2026-12-04) are staged the same way: the fixtures keep the 0.2.8
         # engines until a machine's own record moves to the new line, and the 0.2.8 entries are
         # the rollback target of that move, so all four stay registered and unreferenced here.
-        # strata-q4-117c554a849e is unreferenced for a fourth reason, and it is worth keeping the
-        # reasons apart: nothing here can reference it, because no model in this tree is a Qwen4
-        # GGUF. Its profile is staged on the machine that measured it, and it renders against this
-        # table the moment that machine's record carries the body. Until then the entry is an offer
-        # and not a launch, which is what this test is for -- so it is named, and retiring it is a
-        # decision rather than an oversight.
+        # strata-q4-e654c31512de is unreferenced for the same reason its predecessor was, and the
+        # reasons stay apart: nothing here can reference it, because no model in this tree is a
+        # Qwen4 GGUF. Its profiles are staged on the machine that measured it, and it renders
+        # against this table the moment that machine's record carries the body. Until then the
+        # entry is an offer and not a launch, which is what this test is for -- so it is named.
+        # And strata-q4-117c554a849e is named for the reason the 0.1.43 entry is named: it is the
+        # rollback target of the 2026-12-07 move to 0.2.28, retained until the retention window
+        # closes, so retiring either one is a decision rather than an oversight.
         rollback = {'strata-7695859aa13a', 'strata-296b59d2f73c',
                     'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
-                    'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c', QWEN4}
+                    'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c',
+                    QWEN4, QWEN4_ROLLBACK}
         used = set()
         for name in DEFINITIONS:
             definition = read(machine.HOME / (name + '.json'))
