@@ -102,6 +102,18 @@ def handler(controller, state, operations=None):
                 else:
                     status['csrf_token'] = csrf_token
                     self.send(200, status)
+            elif path == '/api/hwstats':
+                # The living telemetry is read from the sampler's atomic file, never from a driver
+                # call of this process's own: the page's poll must not be the thing that starts a
+                # container. A machine whose sampler has not written yet is told so, not shown a
+                # stale number beside a fresh one.
+                report = controller.hwstats.read() if controller else None
+                if report is None:
+                    self.send(503, {'error': 'Hardware statistics are not published on this machine yet.'})
+                else:
+                    payload, age = report
+                    self.send(200, {**payload, 'host': (controller.host or {}).get('id'),
+                        'age_s': age})
             elif path.startswith('/api/operations/') and operations:
                 operation = operations.read(path.removeprefix('/api/operations/'))
                 if operation:
@@ -257,6 +269,13 @@ def refresh(controller, state, operations):
     # slower to say anything at all, and a hung daemon would make it say nothing.
     try:
         controller.power.refresh_if_due()
+    except Exception:
+        pass
+    # The sampler is ensured on the same slow cadence as the power pass: a missing sampler, one
+    # that has stopped, or one started by an older revision is replaced here, and no page poll ever
+    # waits on a container start for it.
+    try:
+        controller.hwstats.refresh_if_due()
     except Exception:
         pass
     # ...and keeps saying what this machine is serving, because a router that was never told is a

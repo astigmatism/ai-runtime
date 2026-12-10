@@ -24,6 +24,7 @@ from .config import (ALIASES_FILE, ALIASES_VERSION, PAIR_GROUPS,
     available_profiles, catalog_names, clean_alias, configurations_for, default_profile, digest,
     gpu_architectures, host_display_name, host_id, model_id, models_of, nameable_models, profile_body,
     read, read_aliases, render, require, resolve_profile, router_target, service_engine)
+from .hwstats import Hwstats
 from .power import Power
 from .system import System, atomic_json, future, lock, now
 
@@ -91,6 +92,10 @@ class Controller:
         # touch: every read and write goes through a privileged one-shot container. Lazy about it --
         # constructing it opens nothing -- so a controller that only renders and switches pays nothing.
         self.power = Power(self)
+        # The living telemetry a sidebar monitor reads: one long-lived sampler container per machine,
+        # ensured on the status loop's cadence and read from its atomic file. Constructing it opens
+        # nothing either, so inspection and rendering pay nothing for it.
+        self.hwstats = Hwstats(self)
 
     def load(self, filename, default=None):
         path = self.state / filename
