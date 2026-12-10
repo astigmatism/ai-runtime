@@ -20,6 +20,7 @@ import argparse
 import collections
 from datetime import datetime, timezone
 import json
+import os
 import subprocess
 import time
 
@@ -135,6 +136,10 @@ def main(argv=None):
             try:
                 atomic_json(args.out, {'version': 1, 'fields': list(FIELDS), 'updated_at': now(),
                     'interval': args.interval, **payload})
+                # The sampler owns this file as root, and the controller reads it as its own uid:
+                # atomic_json's private 0600 would make every second rewrite a permission error for
+                # the one reader the payload exists for. Telemetry is not a secret.
+                os.chmod(args.out, 0o644)
             except Exception:  # noqa: BLE001 - an unwritable out path is reported by its absence
                 pass
         if not args.loop:
