@@ -142,6 +142,10 @@ def main(argv=None):
         time.sleep(max(args.interval, 0.05))
 
 
+if __name__ == '__main__':
+    raise SystemExit(main())
+
+
 class Hwstats:
     """The controller's face over the sampler: keep its container alive, and read what it wrote."""
 
