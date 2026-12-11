@@ -1236,6 +1236,39 @@ def exclusive_devices(host, options, text):
     return [*text, vision], vision_cuda
 
 
+def reserved_cuda_order(host, text_devices, vision):
+    """The reserved cards in the order the container numbers them, and so the ordinals they take.
+
+    The engines that configure themselves from the environment start their inference and encoder
+    children with `CUDA_DEVICE_ORDER=PCI_BUS_ID` (Strata's child_env and vision_env), so the
+    container numbers the cards it is given in the host's PCI bus order and *not* in the order they
+    are reserved. A host that states that order -- `bus_order`, every card it declares, PCI-ascending
+    -- therefore places the shared vision card at the ordinal its bus holds among them, and the text
+    cards at the ordinals they hold beside it. A host that states none keeps the derivation this
+    renderer has always used: the shared card appended after the text cards and numbered
+    len(text_devices). That is the ordinal its bus holds on a host whose shared card is the highest
+    of the reserved set -- every host this has been true of until Daisy, where the shared card sits
+    on the lowest bus and is therefore the *first* card the container numbers, not the last.
+
+    The controller has no GPU access, so the order is the host's measured statement and not a guess:
+    what is checked here is that the list names exactly the cards this host declares, in some order;
+    which order they are in is the host's answer about its own bus.
+    """
+    cards = [*text_devices, vision]
+    bus = host.get('bus_order')
+    if bus is None:
+        return cards
+    declared = [gpu for pair in host['gpu_ids'].values() for gpu in pair]
+    require(isinstance(bus, list) and all(isinstance(item, str) for item in bus)
+        and sorted(bus) == sorted([*declared, vision]),
+        'bus_order must list every card this host declares -- both text pairs and the shared '
+        'vision GPU -- as full GPU UUIDs. The container numbers the cards it is given in the host\'s '
+        'PCI bus order, so a list that is not exactly those cards is a typo, not a placement; the '
+        'order within it is the host\'s measured statement of its bus and is obeyed as stated')
+    position = {gpu: index for index, gpu in enumerate(bus)}
+    return sorted(cards, key=lambda gpu: position[gpu])
+
+
 def engine_vision_gpu(name, host, engine, options, environment, text_devices):
     """The shared vision GPU as an engine that configures itself from the environment sees it.
 
@@ -1269,23 +1302,32 @@ def engine_vision_gpu(name, host, engine, options, environment, text_devices):
     require(requested in ('no', 'none', 'yes', 'gpu'), name + ': --vision states ' + requested +
         '; a profile for a host with a shared vision GPU states the text-only default and lets the '
         'renderer move the encoder onto that card, and a CPU encoder is not what the card is for')
-    # The encoder's card is a number in the container's own CUDA_VISIBLE_DEVICES, and it is derived
-    # here rather than read from the host. The container is handed the text cards and then the shared
-    # card, so the shared card is numbered len(text_devices) in that order -- and one host now serves
-    # a solo configuration whose text model takes four cards alongside a paired one whose text model
-    # takes two, so the same card is CUDA4 in one container and CUDA2 in the other and a single host
-    # integer cannot name both. What keeps the encoder off a text card is not the number: it is the
-    # require above refusing the shared card as a text-pair member, and this function appending it
-    # last. host.json's vision_cuda_device is a statement about the solo case, which is the number a
-    # person reads when they look at the host; nothing here obeys it, so it cannot be wrong in a way
-    # that moves the encoder.
-    index = len(text_devices)
+    # The encoder's card is a number in the container's own numbering, and the container numbers the
+    # cards it is given in the host's PCI bus order -- the engines that configure themselves from the
+    # environment pin CUDA_DEVICE_ORDER=PCI_BUS_ID for their children -- not in the order they are
+    # reserved. A host that states its bus order places the shared card at the ordinal its bus holds
+    # among them; a host that states none keeps the derivation this has always been, the shared card
+    # appended last and numbered len(text_devices), which is right on a host whose shared card is the
+    # highest bus of the reserved set. One host serves a solo configuration whose text model takes
+    # four cards alongside a paired one whose text model takes two, so the same card is CUDA4 in one
+    # container and CUDA2 in the other and a single host integer can never name both: what the host
+    # states is the ordering, not an integer. What keeps the encoder off a text card is the require
+    # above refusing the shared card as a text-pair member, and this function placing it by that
+    # ordering. host.json's vision_cuda_device stays the documentary solo number a person reads when
+    # they look at the host; nothing here obeys it, so it can never be wrong in a way that moves the
+    # encoder.
+    ordered = reserved_cuda_order(host, text_devices, vision)
+    index = ordered.index(vision)
     stated = host.get('vision_cuda_device')
     require(stated is None or type(stated) is int, name +
         ': vision_cuda_device, if a host states it at all, is an int. It documents the index the '
-        'solo configuration numbers the shared vision GPU at; the encoder is placed by the value '
-        'derived above, so a host stating a string is a typo, not a placement decision.')
-    environment[engine['environment']['--vision']] = 'yes'
+        'solo configuration numbers the shared vision GPU at; the encoder is placed by the ordering '
+        'computed above, so a host stating a string is a typo, not a placement decision.')
+    # An operator who states --vision gpu has chosen the GPU encoder for the card being placed here,
+    # and a card under the engine's own reader rule (the CPU reader under 24 GB of VRAM) would
+    # otherwise get the CPU encoder; that choice is kept. The text-only default and --vision yes
+    # leave the reader to the engine's own rule for the card it finds.
+    environment[engine['environment']['--vision']] = 'gpu' if requested == 'gpu' else 'yes'
     environment[device_variable] = str(index)
     return [*text_devices, vision], index
 
@@ -1651,7 +1693,16 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
     # the container can see. Both are checked against what the host can actually place, because a
     # four-card launch rendered onto a two-card host is otherwise a container of two cards whose engine
     # was told to use four -- and that boot fails after the drain, on a machine that was serving.
-    text_indices = [str(index) for index in range(len(text_devices))]
+    # The container numbers the cards it is given in the host's bus order (reserved_cuda_order), so
+    # with the shared card reserved the text cards' ordinals are wherever their buses fall beside it
+    # and not automatically 0..len-1; a host that states no bus order keeps the derivation, where the
+    # shared card is appended last and the text cards are 0..len-1.
+    if vision_index is not None:
+        ordered = reserved_cuda_order(host, text_devices, host['vision_gpu_id'])
+        text_cards = set(text_devices)
+        text_indices = [str(index) for index, gpu in enumerate(ordered) if gpu in text_cards]
+    else:
+        text_indices = [str(index) for index in range(len(text_devices))]
     if '--gpus' in options:
         require([item.strip() for item in str(options['--gpus']).split(',')] == text_indices, name +
             ': --gpus must name the text cards in the order this host can place them, as '
@@ -1661,10 +1712,11 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
     if visible is not None:
         require([item.strip() for item in str(visible).split(',')] == text_indices, name +
             ': the container-visible GPU list must state the text cards as ' + ','.join(text_indices) +
-            '; the shared vision GPU is appended by the renderer, being a fact of the host')
+            '; the shared vision GPU is placed by the renderer, being a fact of the host')
     if vision_index is not None:
         # Indices rather than UUIDs, because that is what this engine is addressed in: the encoder is
-        # placed by the same numbering, so `--gpus 0,1` keeps meaning the text cards.
+        # placed by the same numbering, so the profile's `--gpus` keeps naming the text cards wherever
+        # the host's bus order puts them.
         environment['CUDA_VISIBLE_DEVICES'] = ','.join(str(index) for index in range(len(reserved)))
     cfg.update(image=engine['tag'], container_name=definition['container_name'], command=[],
         environment=environment, volumes=mounts,

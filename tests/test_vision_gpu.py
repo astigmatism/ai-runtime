@@ -5,7 +5,7 @@ import shutil
 import tempfile
 import unittest
 
-from models import CODING, EVERYDAY
+from models import CODING, EVERYDAY, STRATA_PAIR
 from runtime.config import engine_interface, read, render
 from tests import machine
 from runtime.controller import Controller
@@ -99,6 +99,84 @@ class VisionTests(unittest.TestCase):
                 definition = copy.deepcopy(original); definition['arguments'][key] = value
                 p.write_text(json.dumps(definition))
                 with self.subTest(key=key), self.assertRaises(RuntimeError):render(config, asked, 'qwen27b-q8-pair')
+
+    def test_a_host_that_states_its_bus_order_places_the_encoder_by_it(self):
+        # Daisy's case, asserted rather than assumed. The shared card sits on the lowest PCI bus of
+        # the host, and the engines that configure themselves from the environment pin
+        # CUDA_DEVICE_ORDER=PCI_BUS_ID for their children, so the container numbers the shared card
+        # first and the text cards beside it -- not last. A host that states no bus order keeps the
+        # derivation (the shared card appended last), which is right on a host whose shared card is
+        # the highest bus and wrong here. The host states its bus order; the encoder is placed at
+        # the ordinal its bus holds (CUDA0), and the profile's --gpus names the text cards at the
+        # ordinals they hold beside it (1,2). The same profile on the same host with no bus order
+        # stated is rendered first, to show the stated order is what moves the encoder.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config'; shutil.copytree(ROOT / 'config', config)
+            home = Path(tmp) / 'profiles'; shutil.copytree(machine.HOME, home)
+            profile = 'flash-next-strata-two-card-iq3-s'
+            path = home / (profile + '.json')
+            plain = machine.stating(vision_host(), home)
+            derivation = render(config, plain, profile)['compose']['services'][STRATA_PAIR]
+            self.assertEqual(derivation['environment']['VISION_DEVICE'], '2')
+            self.assertEqual(derivation['environment']['GPUS'], '0,1')
+            definition = read(path)
+            definition['arguments']['--gpus'] = '1,2'
+            definition['container']['environment']['CUDA_VISIBLE_DEVICES'] = '1,2'
+            path.write_text(json.dumps(definition))
+            host = vision_host()
+            host['bus_order'] = [VISION, *BASE['gpu_ids']['daytime'], *BASE['gpu_ids']['nighttime']]
+            asked = machine.stating(host, home)
+            service = render(config, asked, profile)['compose']['services'][STRATA_PAIR]
+            self.assertEqual(service['environment']['VISION_DEVICE'], '0')
+            self.assertEqual(service['environment']['GPUS'], '1,2')
+            self.assertEqual(service['environment']['VISION'], 'yes')
+            self.assertEqual(service['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2')
+            self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                [*BASE['gpu_ids']['daytime'], VISION])
+            entry = next(m for m in render(config, asked, profile)['catalog']['models']
+                if m['model'] == STRATA_PAIR)
+            self.assertEqual((entry['vision_device'], entry['vision_gpu_uuid']), ('CUDA0', VISION))
+
+    def test_a_bus_order_that_is_not_every_declared_card_is_refused(self):
+        # The controller has no GPU access, so the bus order is the host's statement about its own
+        # cards; what render can check is that the statement names exactly the cards this host
+        # declares. A list missing a card, naming one it does not declare, or not a list at all is a
+        # typo, not a placement, and is refused rather than rendered into a mis-placed encoder.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config'; shutil.copytree(ROOT / 'config', config)
+            home = Path(tmp) / 'profiles'; shutil.copytree(machine.HOME, home)
+            profile = 'flash-next-strata-two-card-iq3-s'
+            path = home / (profile + '.json')
+            definition = read(path)
+            definition['arguments']['--gpus'] = '1,2'
+            definition['container']['environment']['CUDA_VISIBLE_DEVICES'] = '1,2'
+            path.write_text(json.dumps(definition))
+            for bad in ([VISION, *BASE['gpu_ids']['daytime']],
+                        [VISION, 'GPU-not-declared', *BASE['gpu_ids']['daytime'],
+                            *BASE['gpu_ids']['nighttime']],
+                        'not-a-list'):
+                host = vision_host(); host['bus_order'] = bad
+                asked = machine.stating(host, home)
+                with self.subTest(bus_order=bad), self.assertRaises(RuntimeError):
+                    render(config, asked, profile)
+
+    def test_an_explicit_gpu_encoder_choice_is_kept_for_a_small_card(self):
+        # The engine gives a card under its own reader threshold -- the CPU reader under 24 GB of
+        # VRAM -- the CPU encoder when the profile leaves the default. An operator who states
+        # --vision gpu has chosen the GPU encoder for the card being placed here, which is what
+        # Daisy's 8 GB shared card needs; that choice reaches the container rather than being forced
+        # back to the engine's default of leaving the reader to the card it finds.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config'; shutil.copytree(ROOT / 'config', config)
+            home = Path(tmp) / 'profiles'; shutil.copytree(machine.HOME, home)
+            profile = 'flash-next-strata-two-card-iq3-s'
+            path = home / (profile + '.json')
+            definition = read(path)
+            definition['arguments']['--vision'] = 'gpu'
+            path.write_text(json.dumps(definition))
+            asked = machine.stating(vision_host(), home)
+            service = render(config, asked, profile)['compose']['services'][STRATA_PAIR]
+            self.assertEqual(service['environment']['VISION'], 'gpu')
 
     def test_live_gpu_order_reservations_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
