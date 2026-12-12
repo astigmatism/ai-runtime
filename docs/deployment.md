@@ -266,14 +266,17 @@ documents was restamped, from which digest to which, and what was done about pub
 
 There is no second retirement log — the record is the receipt — and every row of it was written by the machine
 it describes.
+
 The act has been done on a production box: Rosalina retired its own `flash-next-strata-solo-thinking-recovery-cache-yarn`
 in favour of `flash-next-strata-solo-thinking-recovery-cache` on 2026-10-29, at `608b8f8`, and the answer came
 back `"drain": "none"` — the six configurations it still offers rendered to the digests they held beforehand, and
 the release it was running rendered to the digest its own receipt holds. Its 512K body is gone from its
 `profiles_dir`, its record carries the row, and a client or operator typing the old name is refused by name and
-pointed at the replacement. That retirement had an empty answer in both new fields, and correctly so: the yarn
-configuration published no service ID of its own, so the list a router was told was unchanged, nothing needed
-restamping, and the machine's publication record was left where it was.
+pointed at the replacement. Its answer was empty in both of the fields a retirement now carries —
+`offline_services` had no ID to report and `receipt` restamped nothing — and correctly so: that configuration
+published no service ID its replacement did not publish as well, so the list a router held did not move, and a
+machine that has changed nothing a client can ask for leaves its receipt and its publication record where they
+were.
 
 The consequence for the LLM Router is intended and not a regression. While a configuration is offered, its
 service IDs appear in this machine's published document under `offline_services` of the configurations that do
