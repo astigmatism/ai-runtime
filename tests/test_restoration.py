@@ -404,6 +404,42 @@ class RestorationTests(unittest.TestCase):
         self.assertEqual(published['models'][0]['display_name'], 'Workhorse')
         self.assertEqual(published['models'][0]['model'], 'qwen3.8-27b-q8_0-tensor-next')
 
+    def test_slow_router_snapshot_is_read_once_and_refreshed_on_the_next_poll(self):
+        real = self.system.http
+        calls = []
+        def slow_router(url, body=None, headers=None, timeout=None, method=None):
+            if url.endswith('/runtime-state'):
+                calls.append(timeout)
+                if timeout is None or timeout < 15:
+                    raise TimeoutError('router snapshot took 15 seconds')
+            return real(url, body, headers, timeout, method)
+        with patch.object(self.system, 'http', side_effect=slow_router):
+            self.assertTrue(self.c.status()['ready'])
+            self.assertEqual(len(calls), 1)
+            self.system.draining = True
+            status = self.c.status()
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(status['ready'])
+            self.assertFalse(status['service']['serving'])
+            self.assertTrue(status['maintenance']['draining'])
+
+    def test_timeout_after_drain_and_during_cleanup_is_retried_by_announcement(self):
+        previous = self.c.load('active.json')
+        real = self.system.http
+        def timeout_while_drained(url, *args, **kwargs):
+            if self.system.draining and url.endswith('/runtime-state'):
+                raise TimeoutError('router snapshot timed out')
+            return real(url, *args, **kwargs)
+        with patch.object(self.system, 'http', side_effect=timeout_while_drained):
+            with self.assertRaisesRegex(RuntimeError, 'drain release unconfirmed'):
+                self.c.transition('qwen27b-q6k-pair')
+            self.assertTrue(self.system.draining)
+            self.assertEqual(self.c.load('transaction.json')['phase'], 'failed')
+        self.c.announce()
+        self.assertEqual(self.c.load('active.json')['bundle'], previous['bundle'])
+        self.assertTrue(self.c.serving())
+        self.assertFalse(self.system.draining)
+
     def test_a_drain_left_by_a_finished_attempt_is_released(self):
         """The drain outlives the transaction when the pass that would release it cannot reach the
         router: the machine is serving, the router is not handing anything out, and only the reason

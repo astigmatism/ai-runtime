@@ -33,6 +33,8 @@ from .system import System, atomic_json, future, lock, now
 # down for the afternoon is not asked five times a minute, every minute, for hours.
 ANNOUNCE_RETRY_SECONDS = 300
 DRAIN_HEAL_SECONDS = 60
+# The admin state includes live backend probes. Daisy measured individual reads close to 10 s.
+ROUTER_STATE_TIMEOUT = 20
 
 class RouterRefused(RuntimeError):
     """A router answered and said no."""
@@ -150,6 +152,8 @@ class Controller:
             url = self.host['router_admin_url'].rstrip('/') + '/admin/api/' + path
         # Only pass the verb when there is one: a caller that says nothing means GET, and a
         # double written against the shape this code had for two years keeps working.
+        if path == 'runtime-state' and body is None and method is None:
+            return self.system.http(url, headers=headers, timeout=ROUTER_STATE_TIMEOUT)
         return self.system.http(url, body, headers, **({} if method is None else {'method': method}))
 
     def admin(self, path, body=None):
@@ -188,7 +192,9 @@ class Controller:
         """
         call = self.admin_healing_for(sink, 'runtime-state') if healing else \
             self.router_call(sink, 'runtime-state')
-        state = call['runtime']
+        return self.drain_from_state(sink, call['runtime'])
+
+    def drain_from_state(self, sink, state):
         mine = self.target['host'] if sink['kind'] == 'http' else None
         if sink['kind'] == 'http' and 'draining_hosts' in state:
             report = (state.get('hosts') or {}).get(mine) or {}
@@ -302,6 +308,23 @@ class Controller:
         self._restore_locked()
         self.save('drain.json', {'checked_at': now(), 'released_at': now(), 'held': len(held)})
         return True
+
+    def status_router_snapshot(self):
+        """Read each sink once for this status poll. The local sink is primary during migration."""
+        primary = None
+        draining = False
+        for sink in self.sinks():
+            try:
+                reply = self.router_call(sink, 'runtime-state')
+            except Exception as error:
+                if self.mirror(sink) and unreachable(error):
+                    continue
+                raise
+            if primary is None:
+                primary = reply
+            report = self.drain_from_state(sink, reply['runtime'])
+            draining = draining or report['draining']
+        return primary, draining
 
     def router_view(self):
         """One router's runtime-state, for the read-only surfaces that have always shown one.
@@ -677,6 +700,9 @@ class Controller:
         atomic_json(self.state / 'provisioning' / (bundle['profile'] + '.json'), receipt)
 
     def verdict(self, bundle):
+        return self.verdict_for_router(bundle, self.router_supported_kinds())
+
+    def verdict_for_router(self, bundle, kinds):
         """The hard reasons a switch to this bundle is refused, and nothing softer.
 
         A refusal is evidence the machine cannot do the job: a warm boot that was measured and
@@ -688,7 +714,6 @@ class Controller:
         """
         reasons = []
         kind = bundle['catalog'].get('backend_kind')
-        kinds = self.router_supported_kinds()
         if kind and kinds is not None and kind not in kinds:
             reasons.append('The deployed router does not support backend kind ' + kind +
                 '; a switch to this profile is refused until the router is updated to a release that does')
@@ -1528,7 +1553,8 @@ class Controller:
                 return False
             if self.draining_for_me(healing=False):
                 return False
-            return bool(self.observe(bundle)) and all(s['healthy'] for s in self.observe(bundle).values())
+            observed = self.observe(bundle)
+            return bool(observed) and all(s['healthy'] for s in observed.values())
         except Exception:
             return False
 
@@ -1800,8 +1826,15 @@ class Controller:
                     self.finish(tx, 'needs-attention', f'Update failed: {error}; recovery failed: {recovery}')
                     raise RuntimeError('Deployment failed; router remains drained and recovery needs attention') from recovery
             else:
-                if self.owns_drain(tx):
-                    self.set_drain(False, tx)
+                try:
+                    if self.owns_drain(tx):
+                        self.set_drain(False, tx)
+                except Exception as release_error:
+                    # No backend has changed. Close this attempt so the existing orphan-drain
+                    # supervisor can verify the old release and release an abandoned drain.
+                    detail = f'Deployment failed: {error}; drain release unconfirmed: {release_error}'
+                    self.finish(tx, 'failed', detail)
+                    raise RuntimeError(detail) from release_error
                 self.finish(tx, 'failed', str(error))
             raise RuntimeError('Deployment failed: ' + str(error)) from error
 
@@ -1958,6 +1991,13 @@ class Controller:
             # not running, and the services list above already says which is which.
             'offline_services': copy.deepcopy(bundle['catalog'].get('offline_services', [])),
             'last_deployment': self.load('last-deployment.json'), 'updated_at': now()}
+        router_error = None
+        kinds = None
+        try:
+            router, draining = self.status_router_snapshot()
+            kinds = (router.get('router') or {}).get('supported_backend_kinds') or ('ollama', 'llama_cpp')
+        except Exception as error:
+            router_error = error
         # Read-only presentation of the profile registry. It is reported before the live
         # checks below so an unreadable definition never hides the health of the pair. Each
         # selectable configuration carries the same verdict the read-only gate gives: what a
@@ -1968,7 +2008,7 @@ class Controller:
             for entry in configurations.get('selectable', []):
                 try:
                     candidate = render(self.config_dir, self.host, entry['profile'], aliases)
-                    entry['reasons'] = self.verdict(candidate)
+                    entry['reasons'] = self.verdict_for_router(candidate, kinds)
                     entry['notes'] = self.verdict_notes(candidate)
                 except Exception as error:
                     entry['reasons'] = ['This configuration cannot be rendered: ' + str(error)]
@@ -1989,7 +2029,7 @@ class Controller:
         # below, so an unreadable router can never hide the fact that nothing is serving.
         good = self.last_known_good()
         result['restoration'] = self.restoration()
-        result['service'] = {'serving': self.serving(bundle), 'restorable': good is not None,
+        result['service'] = {'serving': False, 'restorable': good is not None,
             'pending': self.restoration_pending(),
             'profile': (good or {}).get('bundle', {}).get('profile')}
         # Names the operator chose, and the reason they might not be in use: a saved file that
@@ -2017,10 +2057,13 @@ class Controller:
                     'exclusive': model.get('exclusive', False),
                     'gpu_names': [names[gpu] for gpu in text if gpu in names],
                     **live})
-            router = self.router_view()
+            if router_error is not None:
+                raise router_error
+            healthy = bool(observed) and all(model['healthy'] for model in observed.values())
+            result['service']['serving'] = healthy and not draining
             state = router['runtime']
             # Requests in flight as one router sees them; see router_view for which one that is.
-            result['maintenance'] = {'draining': self.draining_for_me(healing=False),
+            result['maintenance'] = {'draining': draining,
                 'active_requests': state['active_count'],
                 'queued_requests': state.get('queued_count', 0)}
             tx = self.load('transaction.json', {})
@@ -2042,8 +2085,8 @@ class Controller:
             # address, and never a reason to call this machine unhealthy.
             result['publication'] = self.load('publication.json')
             result['ready'] = bool(active and active['revision'] == self.revision and
-                all(x['healthy'] for x in observed.values()) and catalog_ready and
-                not self.draining_for_me(healing=False) and
+                healthy and catalog_ready and
+                not draining and
                 not self.load('router-maintenance.json', {}).get('reserved') and
                 tx.get('phase') not in PENDING_PHASES)
         except Exception as error:
