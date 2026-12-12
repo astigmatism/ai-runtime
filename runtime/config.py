@@ -733,19 +733,27 @@ def text_groups(host):
 
 
 def gpu_pair(host, group):
-    """The two text GPU UUIDs of one group this host actually declares.
+    """The text GPU UUIDs of one group this host actually declares.
 
     The refusal matters more than the lookup: a one-pair host handed a configuration of the second
     pair used to fail on a missing key or on a total that named four GPUs, and neither said that the
     machine simply does not have that many cards.
+
+    A group holds one or two cards. Two is the pair shape every host has declared so far; one is
+    what a three-text-card declaration leaves in its last group, which is the shape an experiment
+    that cuts one card from a four-card machine takes (Daisy, 2026-12-11: the RTX 4080 cut from the
+    Qwen4-35B-A3B text split to measure the three-card layer split against the four-card baseline).
+    The count the host states is the count the renderer places, and nothing else changes with it:
+    an exclusive configuration still reserves every declared text card, and the card ordinals are
+    still the positions bus_order gives them.
     """
     groups = host['gpu_ids']
     require(group in groups, 'host.json declares no "' + str(group) + '" GPU group; this host declares '
         + ', '.join(text_groups(host)) + '. A configuration places its GPUs on groups this host states, '
         'and a host with fewer cards runs the configurations of a host with fewer cards')
     pair = groups[group]
-    require(len(pair) == 2 and all(x.startswith('GPU-') and 'REPLACE' not in x for x in pair),
-        'Configure two real GPU UUIDs per group in host.json')
+    require(len(pair) in (1, 2) and all(x.startswith('GPU-') and 'REPLACE' not in x for x in pair),
+        'Configure one or two real GPU UUIDs per group in host.json')
     return list(pair)
 
 

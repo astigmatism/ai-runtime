@@ -550,9 +550,40 @@ class ConfigurationTests(unittest.TestCase):
         host = vision_host(); host['gpu_ids']['nighttime'][0] = host['gpu_ids']['daytime'][0]
         with self.assertRaisesRegex(RuntimeError, 'reserves a card twice'):
             render(ROOT / 'config', host, SOLO)
+        # A group holds one or two cards, so a three-card declaration is a host this renderer
+        # serves: the solo configuration is refused only when its --gpus names the four cards it
+        # was written for, naming the cards the host can place is what it has to do instead.
         host = vision_host(); host['gpu_ids']['nighttime'] = host['gpu_ids']['nighttime'][:1]
-        with self.assertRaisesRegex(RuntimeError, 'two real GPU UUIDs'):
+        with self.assertRaisesRegex(RuntimeError, '--gpus must name the text cards'):
             render(ROOT / 'config', host, SOLO)
+        # And a solo configuration that names the three placed cards renders on that host, with
+        # the vision card placed by the bus order as it is everywhere else: the shared card sits
+        # on the lowest bus and the text cards at the ordinals beside it. This is Daisy's
+        # three-card declaration (2026-12-11), and the four-card fixture as shipped is refused
+        # under it, naming the ordinals the bus order gives the text cards.
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, _ = machine.tree(Path(tmp))
+            three = vision_host()
+            three['gpu_ids']['nighttime'] = three['gpu_ids']['nighttime'][:1]
+            three['vision_cuda_device'] = None
+            three['bus_order'] = [VISION, *three['gpu_ids']['daytime'], *three['gpu_ids']['nighttime']]
+            with self.assertRaisesRegex(RuntimeError, r'as 1,2,3'):
+                render(config, machine.stating(three, home), SOLO)
+            path = home / (SOLO + '.json'); definition = read(path)
+            definition['arguments']['--gpus'] = '1,2,3'
+            definition['container']['environment']['CUDA_VISIBLE_DEVICES'] = '1,2,3'
+            path.write_text(json.dumps(definition))
+            bundle = render(config, machine.stating(three, home), SOLO)
+            service = bundle['compose']['services'][STRATA_SOLO]
+            environment = service['environment']
+            self.assertEqual((environment['GPUS'], environment['CUDA_VISIBLE_DEVICES'],
+                environment['VISION'], environment['VISION_DEVICE']),
+                ('1,2,3', '0,1,2,3', 'yes', '0'))
+            self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                [*three['gpu_ids']['daytime'], *three['gpu_ids']['nighttime'], VISION])
+            model = bundle['catalog']['models'][0]
+            self.assertEqual((model['exclusive'], model['vision_device'], model['text_gpu_uuids']),
+                (True, 'CUDA0', [*three['gpu_ids']['daytime'], *three['gpu_ids']['nighttime']]))
 
     def test_ram_prompt_cache_is_shared_for_daytime_and_lowered_only_for_nighttime(self):
         shared = read(ROOT / 'config/shared.json')
