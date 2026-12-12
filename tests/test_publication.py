@@ -19,13 +19,18 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from models import STRATA_SOLO
+import machine
+from models import ARM as ARM_ID, STRATA_SOLO
 from runtime.config import ROUTER_CONTEXT_LIMIT, read, render
 from runtime.controller import Controller
+from runtime.profiles import retire
 from runtime.system import atomic_json
 from test_controller import FakeSystem, vision_host
 
 ROOT = Path(__file__).resolve().parents[1]
+# The experiment of the fixture machine: the Q8 pair's launch published under a service ID of its own, and
+# the row this machine declares offline from every configuration that is not it.
+ARM, CODING, CODING_Q6K = 'qwen27b-q8-pair-arm', 'qwen27b-q8-pair', 'qwen27b-q6k-pair'
 REMOTE = 'http://192.168.1.23:11435'
 TARGET = {'url': REMOTE, 'token_env': 'PUBLISHER_TOKEN'}
 # The router's control credential, named by `admin_token_env` when a deployment wants it called
@@ -41,6 +46,21 @@ OTHER = [{'id': 'whisper-large-v3', 'x_ollama_router': {'health': {'available': 
 def now_iso():
     from runtime.system import now
     return now()
+
+
+# The clock in a published document: every one of these says when, and two publications of the same truth
+# differ by them and by nothing else, which is what makes "the prune changed nothing but the offline list"
+# a question a test can ask without freezing time.
+MOMENTS = ('published_at', 'updated_at', 'verified_at', 'retired_at', 'applied_at')
+
+
+def what_it_says(value):
+    """The part of a published document that is a claim rather than a clock."""
+    if isinstance(value, dict):
+        return {key: what_it_says(item) for key, item in value.items() if key not in MOMENTS}
+    if isinstance(value, list):
+        return [what_it_says(item) for item in value]
+    return value
 
 
 def refusal(code, payload):
@@ -548,6 +568,53 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual({s['kind'] for s in publication['sinks']}, {'file', 'http'})
         self.assertTrue(all('revision' in s or s['kind'] == 'file' for s in publication['sinks']))
 
+    def owning_its_home(self, controller):
+        """Give this machine a home it may write in, and hand back a controller that knows where it is.
+
+        `build()` renders out of the fixture machine's own directory, which is the source's fixture and
+        must stay as it is; a retirement is a write, so it happens in a copy beside the state directory,
+        where the container is mounted to write and where `retire` insists the home be.
+        """
+        home = machine.home(self.state / 'profiles')
+        self.host = machine.stating(self.host, home)
+        atomic_json(self.state / 'host.json', self.host)
+        return Controller(self.config, self.state, 'a' * 40, self.system), home
+
+    def test_a_retired_service_id_is_not_published_as_one_that_is_temporarily_down(self):
+        # `offline_services` is a statement about every configuration this machine offers, which is the one
+        # field of a launch's published document a retirement of another configuration can move. Normally
+        # the act restates the receipt and the next announcement publishes the truth; this is the other
+        # case, a publication working from a bundle written before the retirement -- an announcement that
+        # raced the act, or a receipt an operator has just restored. Rows are pruned against what the
+        # machine offers at the moment of publishing, because a router told `arm` is temporarily offline is
+        # being told it will come back, and after the retirement there is no configuration here it would
+        # come back from.
+        controller = self.build()
+        controller, home = self.owning_its_home(controller)
+        stale = render(self.config, self.host, self.PROFILE)
+        published = [row['aliases'] for row in stale['catalog']['offline_services']]
+        self.assertEqual(published, [['arm']], 'while the arm is offered, every other configuration of '
+            'this machine declares its service ID offline, which is what a client holding it is told')
+        # First the control, because a prune that was too eager is the worse bug: publishing what the
+        # machine still offers loses nothing at all.
+        controller.publish(stale)
+        told = self.published_document()
+        self.assertEqual([row['aliases'] for row in told['offline_services']], published)
+        retire(self.config, self.state, self.host, ARM, CODING)
+        controller.publish(stale)
+        document = self.published_document()
+        self.assertEqual(document['offline_services'], [], 'the row for an ID nobody here offers any more '
+            'is not in the document')
+        self.assertEqual(what_it_says({k: v for k, v in document.items() if k != 'offline_services'}),
+            what_it_says({k: v for k, v in told.items() if k != 'offline_services'}),
+            'and nothing else in the document moved: the same models, the same service IDs they answer, '
+            'the same capability profile -- a prune, not a rewrite')
+        self.assertNotIn(ARM_ID, json.dumps(document))
+        # What the router's clients feel is the other half of the sentence, and it is intended rather than
+        # a regression: while the arm was offered, every other row of this machine answered `arm` with 503
+        # SERVICE_OFFLINE; now the ID is not offered at all, so a client holding it is refused by name and
+        # pointed at the configuration the retirement named.
+
 
 if __name__ == '__main__':
     unittest.main()
@@ -586,6 +653,38 @@ class AnnouncementTests(PublisherTests):
             [('GET', '/admin/api/runtime-state')])
         controller.announce({'publication': controller.load('publication.json')})
         self.assertEqual(self.router.calls, after)
+
+    def test_a_retirement_is_heard_from_because_it_left_no_record_of_having_been_told(self):
+        # The retirement does not push a catalog and does not know what a router is. What it does is clear
+        # this machine's record of having told anybody, which is precisely the condition this loop already
+        # treats as news to tell: the act stays a write to the machine's own directory -- no controller, no
+        # backend, no drain -- and the component that owns publication says it, with its own health gating
+        # and its own backoff. `runtime publish` remains the way to say it this minute.
+        controller = self.build()
+        controller, home = self.owning_its_home(controller)
+        bundle = render(self.config, self.host, self.PROFILE)
+        controller.publish(bundle)
+        controller.save('active.json', {'revision': controller.revision, 'profile': bundle['profile'],
+            'bundle': bundle})
+        self.assertIn('sinks', controller.load('publication.json'))
+        told = self.published_document()
+        self.assertEqual([row['aliases'] for row in told['offline_services']], [['arm']])
+        retire(self.config, self.state, self.host, ARM, CODING)
+        self.assertFalse((self.state / 'publication.json').exists(), 'the act asks for this pass by '
+            'clearing the record of the last one')
+        # And what it tells is the machine as it now stands. The retirement restamped the receipt of the
+        # release that is serving, so the bundle the announcement works from no longer carries the row: a
+        # router that hears this pass learns that `arm` is not offered here at all, which is the truth, and
+        # not that it is temporarily down, which would be a promise nobody here can keep.
+        self.router.catalogs = {}  # the household forgot what this machine serves, as a reboot does
+        controller.announce()
+        self.assertIn('rosalina', self.router.catalogs, 'a machine that has cleared its publication '
+            'record is heard from on the next pass, which is the whole ask')
+        self.assertEqual(self.published_document()['offline_services'], [])
+        self.assertEqual(read(self.state / 'active.json')['bundle']['catalog']['offline_services'], [],
+            'the receipt the act restamped is the bundle this machine publishes, so the announcement that '
+            'follows it cannot say anything the machine does not now offer')
+        self.assertNotIn('error', controller.load('publication.json'))
 
     def test_adding_a_router_publishes_even_when_the_local_receipt_is_successful(self):
         controller = self.adopt()

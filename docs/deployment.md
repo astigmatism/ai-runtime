@@ -109,7 +109,7 @@ unprefixed name, which is the name it had before there was anything to tell it a
 
 A host declares the GPU groups it has, and `gpu_ids` is that declaration: `{"daytime": [...], "nighttime": [...]}` on a four-card host, `{"daytime": [...]}` on a two-card one. Each model states the group it runs on, so a configuration that names two models asks for two groups — the pairs a four-card host has — and a host with one group therefore runs only the configurations whose models fit in it, refusing the others by naming the group that is missing. `"gpu_group": "all"` means every group this host declares — two on Rosalina, one where there is only one — and a model that owns every text card loads nothing else; on a host without a shared vision GPU it runs without one, exactly as it does on a host that has one and does not lend it. Because the cards are numbered inside the container, a profile's `--gpus` and `CUDA_VISIBLE_DEVICES` are checked against the cards actually being placed: a four-card launch rendered onto two cards is refused before the drain rather than booting a container whose engine asks the driver for cards it cannot see. The two-card trial of 2026-10-20 was the argument for that check.
 
-`offline_services` is also per machine. It lists a service ID a client may address that no backend answers any more, and that is only true of a service this machine's own registry offers: a model belonging to another machine publishes nothing here at all, so on a host that never loaded `everyday` — and whose configurations therefore never offered `nighttime` — that ID is not offline, it was never offered here, and publishing it as offline would have the router 503 a name this machine never had.
+`offline_services` is also per machine. It lists a service ID a client may address that no backend answers any more, and that is only true of a service this machine's own registry offers: a model belonging to another machine publishes nothing here at all, so on a host that never loaded `everyday` — and whose configurations therefore never offered `nighttime` — that ID is not offline, it was never offered here, and publishing it as offline would have the router 503 a name this machine never had. Which configurations a machine offers is one of its own facts, so this list is the one field of a launch's published document that a retirement of another configuration can move, and a retired configuration's ids leave it for good rather than going temporarily offline: [A machine's own configurations](#a-machines-own-configurations) is what a retirement is held to, and what the router is told afterwards.
 
 Two consequences are worth knowing before editing a `hosts` list. Adding a configuration of another machine to this source is safe: the updater's candidate validation renders *this host's* active configuration, not every configuration in the revision, so a profile this machine cannot run is never rendered by its release. Taking away one that is running is not: a revision that drops this host from the `hosts` of the configuration serving right now fails that same validation, before the image is cut over and before anything is drained. Both are the guard working; the second is a person discovering at release time that the machine was still serving the configuration they just moved elsewhere.
 
@@ -233,20 +233,56 @@ the replacement, or drop them, and retire it again.
 What it accepts, it does holding both locks, as one write of `registry.json` and one deletion of the body.
 Retirement rows that pointed at the retired configuration are carried onto its replacement, so a client refused
 by the older name is still pointed at a configuration that exists; a stated `default_profile` follows the
-replacement it was a default of, and the result says whether it moved. The machine's remaining configurations
-are then rendered, and if the write would leave this machine offering something it cannot launch, the record and
-the body go back exactly where they were and the refusal says so — a retirement that would leave a machine
-offering a dead end does not happen. The configuration the machine is running is rendered against the digest
-its receipt holds, before the write and after it, and comes out identical: that is the proof that taking a
-definition out of a directory drained nobody, and it is why a retirement that would change a digest is a
-refusal rather than a surprise. There is no second retirement log — the record is the receipt — and every row
-of it was written by the machine it describes.
+replacement it was a default of, and the result says whether it moved. A model body that nothing but the
+retiring configuration loaded goes only when the operator says so, with `--and-models`; without that flag the
+act refuses **before** it writes, naming the bodies it would strand, saying that a body a machine keeps in its
+own directory is either a configuration it offers or a model one of them loads, and pointing at `runtime
+registry` for what loads what — the definition of a measured launch is not this act's to delete on an analogy,
+and a body left behind would make `machine_registry()` refuse the machine's own directory, which is a rollback
+with an unusable message. The machine's remaining configurations are then rendered, and if the write would leave
+this machine offering something it cannot launch, the record and every body it touched go back exactly where
+they were and the refusal says so — a retirement that would leave a machine offering a dead end does not happen.
+
+What the act holds the running launch to is the launch, and the proof of it is after the write rather than
+before it. `config_sha256` is the identity of a whole published document, and one field of that document —
+`offline_services` — is a statement about every configuration this machine offers: a configuration that
+publishes a service ID no other configuration of that machine publishes owns a row in all the others' catalogs,
+so retiring it moves the digest of a launch that did not move at all. The launch — the containers, their
+arguments, mounts and images, the cards they reserve, the manifest, and what the models are called — is held to
+equality and compared field by field, and a retirement that would move any part of it is a refusal that names
+the field: *`qwen27b-q8-pair` would launch something its receipt does not describe, because
+`compose.services.<model>` moved*. Only `catalog.offline_services` is allowed to move when a configuration is
+taken out of service, and when it does the machine does not leave a published document that no longer matches
+its receipt. It restates `active.json` with the bundle the machine renders now — handing back the revision, the
+image and the moment it was applied exactly as they were read, because a receipt rewritten from the part of
+itself that was interesting has stopped being a receipt — and it clears `.state/publication.json`, which is the
+condition the loop that owns publication already treats as news to tell. The receipt is restamped rather than
+the catalog republished in the same act because publication belongs to the component that gates it on backend
+health and backs off when a router is down; `retire-profile` still builds no controller, asks no backend
+anything, and drains nothing, and `runtime publish` stays the way to say it this minute. Both facts are in the
+answer, next to `"drain": "none"`: `offline_services` names the service IDs that stopped being answerable, the
+row each one travelled in, and the retirement that took it, and `receipt` says which of the machine's own
+documents was restamped, from which digest to which, and what was done about publication.
+
+There is no second retirement log — the record is the receipt — and every row of it was written by the machine
+it describes.
 The act has been done on a production box: Rosalina retired its own `flash-next-strata-solo-thinking-recovery-cache-yarn`
 in favour of `flash-next-strata-solo-thinking-recovery-cache` on 2026-10-29, at `608b8f8`, and the answer came
 back `"drain": "none"` — the six configurations it still offers rendered to the digests they held beforehand, and
 the release it was running rendered to the digest its own receipt holds. Its 512K body is gone from its
 `profiles_dir`, its record carries the row, and a client or operator typing the old name is refused by name and
-pointed at the replacement.
+pointed at the replacement. That retirement had an empty answer in both new fields, and correctly so: the yarn
+configuration published no service ID of its own, so the list a router was told was unchanged, nothing needed
+restamping, and the machine's publication record was left where it was.
+
+The consequence for the LLM Router is intended and not a regression. While a configuration is offered, its
+service IDs appear in this machine's published document under `offline_services` of the configurations that do
+not answer them, and a client addressing one is answered `503 SERVICE_OFFLINE`: the row exists, somebody here
+runs it, it is just not up. After the retirement the ID is not in the document at all, and the router refuses
+it by name and points the client at the replacement — which is the truth, where a row saying *temporarily
+offline* would be a promise that it comes back. A publication working from a receipt written before the
+retirement, which is an announcement that raced it or a restoration of an older release, has those rows pruned
+against what the machine offers at the moment of publishing, and nothing else in the document moves.
 
 What a machine may not do, and what no release may paper over, is retire what it is serving. What the updater
 may not do is pretend the question is a list in a source tree: a target whose active configuration this machine

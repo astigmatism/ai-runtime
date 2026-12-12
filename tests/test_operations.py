@@ -356,9 +356,12 @@ class ExclusiveOperationTests(OperationFixture, unittest.TestCase):
         self.assertIn(' Stops: ' + CODING + ', ' + EVERYDAY + '.', message)
         self.assertIsNone(self.system.inspect(NIGHT))
         # The placement fact ("the everyday role is offline") is gone with the role; what remains is
-        # what a client cannot ask for, and `nighttime` is not it: the solo backend answers it.
+        # what a client cannot ask for, and `nighttime` is not it: the solo backend answers it. What is
+        # there is `arm` -- this machine's experiment, published by the arm of the Q8 pair alone -- and
+        # `daisy`, which belongs to a configuration of the second machine that this fixture's unscoped
+        # host is offered anyway.
         offline = sorted({alias for entry in self.web_state['status']['offline_services'] for alias in entry['aliases']})
-        self.assertEqual(offline, ['daisy'])
+        self.assertEqual(offline, ['arm', 'daisy'])
         self.assertTrue(self.web_state['status']['ready'])
         # Selecting the configuration that is already running is a no-op, and a no-op stops nothing:
         # the message has no Stops clause because `stops_models` is empty.

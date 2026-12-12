@@ -98,6 +98,13 @@ LOADS = {model: tuple(n for n in SELECTED if model in NAMED[n])
 # model rather than a configuration is that it names no `models` list of its own -- which is also why
 # no configuration may load it as one.
 EVERYDAY_FILE = 'everyday'
+# The one experiment this machine runs: the arm of the Q8 pair, published under a service ID of its own so
+# it can be selected and measured without moving the row that is serving. It is why this machine declares
+# anything offline at all -- an ID some configuration of this machine answers and the running one does not
+# -- and it is what a retirement of an experiment leaves behind: an ID nobody here offers, so a client
+# holding it is refused by name instead of being told a row is temporarily down.
+ARM = 'qwen27b-q8-pair-arm'
+ARM_SERVICE = 'arm'
 # A configuration is filed under the model it is named after, and a model is filed under the id a
 # client routes on, so `service_key(model) is model_id(model)` is the whole identity rule; the tests
 # read it once here instead of trusting a key that used to be spelled `coding`.
@@ -953,10 +960,22 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual(entry['exclusive'], exclusive(name))
                 self.assertEqual(rendered['catalog']['configuration'],
                     {'id': name, 'exclusive': exclusive(name)})
-                # Nothing a client sends is left unpublished, in any configuration: the one that loads
-                # a single model answers `nighttime` from that model, so the router has no offline
-                # service to report for it either. What differs is only how many models are launched.
-                self.assertEqual(rendered['catalog']['offline_services'], [])
+                # Nothing a client sends is left unanswered and unsaid. Every configuration of this
+                # machine answers `local-active`, `daytime` and -- from the model it loads beside its own,
+                # or declared offline when it does not -- `nighttime`; and every configuration but the arm
+                # declares `arm` offline, because the arm is the one configuration here that publishes a
+                # service ID no other configuration publishes. That row is the machine saying "someone
+                # offers that name, this launch is not the one", which is what stops a client holding it
+                # from failing forever with nothing to show; the arm itself answers it, so it declares
+                # nothing. A configuration built for the second machine declares none of this machine's
+                # names either: an ID another box offers is not one this box ever promised.
+                declares = [] if name == ARM or ROSALINA not in read(machine.HOME / (name + '.json'))['hosts'] \
+                    else [{'model': OWN[ARM], 'aliases': [ARM_SERVICE],
+                        'reason': 'not_loaded_by_this_configuration'}]
+                self.assertEqual([{'model': service['model'], 'aliases': service['aliases'],
+                    'reason': service['reason']} for service in rendered['catalog']['offline_services']],
+                    declares,
+                    'Configuration ' + name + ' does not publish the offline list this machine owes a router')
                 # One service per model the file names, in the order it names them, each filed under
                 # the model it loads -- which is the claim this whole change rests on.
                 self.assertEqual(list(rendered['compose']['services']), NAMED[name])
@@ -2448,9 +2467,12 @@ class ServiceIdentityTests(unittest.TestCase):
         loading the model that used to answer it — its request just fails, forever, with nothing
         telling it why. So for every configuration each ID a client may send is asserted to be either
         published by a model that is loaded or listed in `offline_services` with a reason a status
-        page can show. Nothing is offline in any configuration today: the configuration that loads one
-        model answers `nighttime` from that model, which is the whole reason it is a configuration and
-        not an experiment.
+        page can show. Nothing was offline in any configuration for a long time: the configuration that
+        loads one model answers `nighttime` from that model, which is the whole reason it is a
+        configuration and not an experiment. The arm of the Q8 pair is the experiment — an ID only it
+        publishes, so offline for every other row of this machine while it is offered, and offered by
+        nobody after it is retired — which makes the rule worth stating now that the fixture has a case
+        for it.
         """
         for name in SELECTED:
             definition = read(machine.HOME / (name + '.json'))
@@ -2474,8 +2496,16 @@ class ServiceIdentityTests(unittest.TestCase):
                 self.assertEqual(published & offline, set(),
                     'Configuration ' + name + ' answers ' + str(published & offline) + ' and also '
                     'declares it offline')
-                self.assertEqual(offline, set(), 'Configuration ' + name +
-                    ' declares a service offline that every model here answers')
+                # An ID this machine declares offline is one some other configuration of this machine
+                # answers, and here that is exactly one ID: the arm's. Anything else in this set is a name
+                # this machine offers from nowhere, which is the quietly-missing failure this test exists
+                # for -- and the household used to be able to assert `offline == set()` precisely because
+                # it ran no experiments, every configuration loading the night resident rather than leaving
+                # its ID to another row.
+                self.assertEqual(offline - published, set() if name == ARM else {ARM_SERVICE},
+                    'Configuration ' + name + ' declares ' + str(offline - published) + ' offline; this '
+                    'machine offers ' + ARM_SERVICE + ' from ' + ARM + ' alone, and answers everything '
+                    'else from the configuration it is running')
 
     def test_a_retired_service_id_is_answered_by_nothing(self):
         """`trial` addressed the Strata engine while it was an experiment and nobody's default.

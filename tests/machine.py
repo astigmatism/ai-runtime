@@ -23,6 +23,7 @@ import shutil
 from pathlib import Path
 
 from runtime.config import machine_registry, read
+from runtime.system import atomic_json
 
 ROOT = Path(__file__).resolve().parents[1]
 # The source's config directory: shared.json with the engines, host.example.json, and no configuration
@@ -74,3 +75,33 @@ def home(destination):
 def record(config_dir=CONFIG, host=HOST):
     """What the fixture machine says about itself: its order, its renames, its retirements, its default."""
     return machine_registry(config_dir, host)
+
+
+# A model body this machine keeps that exactly one configuration loads: the shape a retirement has to
+# refuse over, because the day that configuration is taken out of service the body is left with nobody
+# offering it and nobody loading it, and `machine_registry()` is right to refuse to read a directory that
+# holds one. Named for what it is -- a trial's definition, kept beside the launch it was measured on.
+TRIAL = 'qwen27b-q8-pair-arm-trial'
+
+
+def load_alone(destination, configuration):
+    """Give this machine's home a model body `configuration` loads and no other configuration loads.
+
+    The fixture machine owns no such body: every model here is either a configuration's own name or the
+    night resident a dozen of them mount, which is exactly why an orphaned definition is a case a test has
+    to write rather than find. It is the night resident copied under a name of its own, publishing a
+    service ID of its own, added to `configuration`'s `models` -- and it is a definition and nothing more,
+    never launched, because what it exists to test is what a retirement says about a body it would leave
+    behind, not what that body would have run.
+    """
+    destination = Path(destination)
+    body = copy.deepcopy(read(HOME / 'everyday.json'))
+    body.update({'id': TRIAL, 'container_name': 'qwen38-trial', 'host_port': 18082,
+        'display_name': body['display_name'] + ' trial'})
+    body['arguments']['--alias'] = body['arguments']['--alias'] + '-trial'
+    body['catalog']['aliases'] = ['trial']
+    atomic_json(destination / (TRIAL + '.json'), body)
+    loaded = read(destination / (configuration + '.json'))
+    loaded['models'] = [*(loaded.get('models') or []), TRIAL]
+    atomic_json(destination / (configuration + '.json'), loaded)
+    return TRIAL

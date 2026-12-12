@@ -13,3 +13,8 @@ EVERYDAY = 'qwen3.8-27b-abliterated-q6_k'
 STRATA_SOLO = 'qwen3.8-flash-next-ud-iq4_xs'
 STRATA_PAIR = 'qwen3.8-flash-next-iq3_s'
 STRATA_DAISY = 'qwen3.8-flash-next-iq3_xxs'
+# The arm of the Q8 pair: that launch again, published under a service ID of its own so the experiment can
+# be selected and measured without moving the row that is serving. It is the only model on this machine with
+# an ID no other configuration publishes, which makes it the first thing `offline_services` has ever had to
+# report -- and the ID a retirement leaves with nobody offering it.
+ARM = 'qwen3.8-27b-q8_0-tensor-next-arm'

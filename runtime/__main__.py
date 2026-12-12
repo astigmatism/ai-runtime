@@ -147,6 +147,10 @@ def main():
     # `retire` is a different thing entirely -- it tells the routers this machine serves nothing.
     parser.add_argument('--replacement', help='with retire-profile: the configuration its name resolves '
         'to from now on, which has to be one this machine offers')
+    parser.add_argument('--and-models', action='store_true', help='with retire-profile: take out of service '
+        'too the model bodies only this configuration loads, which nothing would offer or load once it is '
+        'gone. Refused without this flag, because a model definition is a measurement and the machine is not '
+        'to delete one on an analogy')
     # Only `power` reads these. A card is named by UUID or by enough of its name to be one card;
     # `--plans` prints the rung table without touching a driver.
     parser.add_argument('--gpu')
@@ -197,7 +201,11 @@ def main():
     if args.action in ('registry', 'retire-profile'):
         # Refused above if no machine was named. Neither action asks a backend or a container to do
         # anything: which configurations this machine offers, and whether one of them has been taken out of
-        # service, lives in the machine's own directory. No controller, no Docker, nothing drained.
+        # service, lives in the machine's own directory. No controller, no Docker, nothing drained. A
+        # retirement does write, twice over when the published catalog moved -- the record beside the bodies
+        # and the receipt of the release that is serving -- and it asks no router anything: clearing the
+        # publication record is what asks the loop that owns publication to speak again, and `runtime publish`
+        # is the way to say it this minute.
         state = Path(os.environ['RUNTIME_STATE_DIR'])
         if args.action == 'registry':
             result = profiles.audit(config_dir, host, state)
@@ -206,7 +214,7 @@ def main():
                 'of service with --profile, and the one that replaces it with --replacement. A retirement '
                 'leaves behind a refusal that has to point somewhere a client can still go')
             result = profiles.retire(config_dir, state, host, args.profile,
-                resolve_profile(args.replacement, config_dir, host))
+                resolve_profile(args.replacement, config_dir, host), and_models=args.and_models)
         print(json.dumps(result, indent=2))
         return
     readonly = args.action in ('inspect', 'render', 'validate', 'status', 'check', 'gate')

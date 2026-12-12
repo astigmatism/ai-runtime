@@ -681,6 +681,64 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def without_offline_services(bundle):
+    """A rendered bundle with the published catalog's list of offline service IDs taken back out of it.
+
+    `offline_services` is the one field of a bundle that describes what this machine is *not* running, and it
+    is read out of the machine's whole record -- every configuration it offers, not only the one being
+    launched. So it is also the one field that taking a configuration out of service is meant to move: the
+    ids a retired configuration published stop being ids this machine offers, which is the point of the act
+    and not a drain. The deep copy is the whole care this takes -- a caller hands a receipt to this, and a
+    receipt is not scratch paper.
+    """
+    reduced = copy.deepcopy(bundle)
+    reduced.pop('config_sha256', None)
+    (reduced.get('catalog') or {}).pop('offline_services', None)
+    return reduced
+
+
+def launch_sha256(bundle):
+    """The digest of the part of a rendered bundle that predicts what runs.
+
+    Everything `config_sha256` covers except `catalog.offline_services`: the Compose services with their
+    images, mounts, ports and GPU reservations, the model entries, the manifest, the artifact list, and
+    everything the catalog says about what *is* loaded. Two bundles with the same `launch_sha256` start the
+    same containers with the same weights on the same cards; they may still publish different lists of what
+    is offline, and a machine that has just taken a configuration out of service publishes a different list
+    by definition. It is computed when asked rather than stored in the bundle, because `config_sha256` is the
+    identity of a release and nothing here is spending a re-render of every machine's launch to say so.
+    """
+    return digest(without_offline_services(bundle))
+
+
+def launch_differences(before, after):
+    """Where two rendered bundles differ, once the offline service list is out of the way.
+
+    Names and not digests, as far down as an operator reasons: `compose.services.<model>` for a container
+    that moved, `catalog.context_length` for a published document that says something else about what is
+    loaded, `artifacts` for a bundle whose declared weights changed. Two 64-character digests tell a person
+    reading a refusal on their own machine that something changed -- which they know -- and not what.
+    """
+    before, after = without_offline_services(before), without_offline_services(after)
+    moved = []
+    for key in sorted(set(before) | set(after)):
+        if before.get(key) == after.get(key):
+            continue
+        if not isinstance(before.get(key), dict) or not isinstance(after.get(key), dict):
+            moved.append(key)
+            continue
+        for field in sorted(set(before[key]) | set(after[key])):
+            if before[key].get(field) == after[key].get(field):
+                continue
+            if key == 'compose' and field == 'services':
+                old, new = before[key].get('services') or {}, after[key].get('services') or {}
+                moved += ['compose.services.' + service for service in sorted(set(old) | set(new))
+                    if old.get(service) != new.get(service)]
+                continue
+            moved.append(key + '.' + field)
+    return moved
+
+
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)

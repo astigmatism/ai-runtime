@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from models import CODING, CODING_Q6K, EVERYDAY, STRATA_DAISY, STRATA_PAIR, STRATA_SOLO
+from models import ARM, CODING, CODING_Q6K, EVERYDAY, STRATA_DAISY, STRATA_PAIR, STRATA_SOLO
 from runtime.config import digest, model_id, read, render, service_engine
 import machine
 from runtime.controller import Controller
@@ -786,12 +786,14 @@ class ControllerTests(unittest.TestCase):
         catalog = read(self.state / 'router/active-model.json')
         self.assertEqual({k: catalog['configuration'][k] for k in ('id', 'exclusive', 'runtime_revision')},
             {'id': 'qwen27b-q8-pair', 'exclusive': False, 'runtime_revision': 'a' * 40})
-        # This fixture's host.json names no machine, so its registry is the whole list, and the one
-        # service ID nothing here answers belongs to the second machine's configuration. That is the
-        # fallback stated out loud rather than a bug in the catalog: an unscoped host is offered every
-        # configuration there is, so it is responsible for saying which of their IDs are not loaded.
+        # This fixture's host.json names no machine, so its registry is the whole list, and the service
+        # IDs nothing here answers are the second machine's and this machine's own experiment: `arm`,
+        # published by the arm of the Q8 pair and by nothing else. That is the fallback stated out loud
+        # rather than a bug in the catalog: an unscoped host is offered every configuration there is, so it
+        # is responsible for saying which of their IDs this launch does not load.
         self.assertEqual([(x['model'], x['aliases'], x['reason']) for x in catalog['offline_services']],
-            [('qwen3.8-flash-next-iq3_s', ['daisy'], 'not_loaded_by_this_configuration'),
+            [(ARM, ['arm'], 'not_loaded_by_this_configuration'),
+                ('qwen3.8-flash-next-iq3_s', ['daisy'], 'not_loaded_by_this_configuration'),
                 (STRATA_DAISY, ['daisy'], 'not_loaded_by_this_configuration')])
         # A previous release's bundle predates these fields; recovery still publishes an accurate id.
         legacy = copy.deepcopy(self.bundle)
@@ -914,11 +916,12 @@ class ExclusiveProfileTests(unittest.TestCase):
         self.assertTrue(catalog['configuration']['published_at'])
         # Nothing a client of this machine routes on is offline, and that is the point of this
         # configuration: the one model it loaded answers `nighttime` as well as `daytime`, so nobody
-        # holding that name is told the service is off. The second machine's own service ID is in the
-        # list, because this fixture's host names no machine and is therefore offered the whole registry.
+        # holding that name is told the service is off. What *is* in the list is this machine's own
+        # experiment -- `arm`, which only the arm of the Q8 pair publishes -- and, because this fixture's
+        # host names no machine and is therefore offered the whole registry, the second machine's ID.
         self.assertNotIn('nighttime', [a for x in catalog['offline_services'] for a in x['aliases']])
         self.assertEqual([x['model'] for x in catalog['offline_services']],
-            ['qwen3.8-flash-next-iq3_s', STRATA_DAISY])
+            [ARM, 'qwen3.8-flash-next-iq3_s', STRATA_DAISY])
         self.assertEqual([m['aliases'] for m in catalog['models']], [['local-active', 'daytime', 'nighttime']])
         self.assertEqual(events[-1], ('drain', False))
         tx = read(self.state / 'transaction.json')
@@ -952,23 +955,29 @@ class ExclusiveProfileTests(unittest.TestCase):
         self.assertEqual(self.ups(), [(STRATA_SOLO,)])
         self.assertIsNone(self.system.inspect(self.NIGHT))
 
-    def test_the_one_model_that_answers_every_service_id_leaves_nothing_offline(self):
+    def test_the_one_model_that_answers_every_service_id_leaves_no_client_name_offline(self):
         """`offline_services` is the one fact left, and it is about clients, not about placement.
 
         The pair loads the model behind `nighttime`, so nothing a client routes on is offline; the solo
         configuration loads one model and answers all three IDs from it, so the honest status still says
-        nothing is offline. That is the whole reason this is one fact and not two: a page that also
-        reported the unloaded model as a missing placement would tell a client its `nighttime` was gone
-        while every request to it was being served.
+        nothing of a client's names is offline. That is the whole reason this is one fact and not two: a
+        page that also reported the unloaded model as a missing placement would tell a client its
+        `nighttime` was gone while every request to it was being served.
         """
-        # The second machine's own service ID is in both lists: this fixture's host names no machine, so
-        # it is offered the whole registry and answers for all of it.
+        # What the list does hold are IDs this launch does not offer because another configuration does:
+        # this machine's own experiment, and -- since this fixture's host names no machine, so it is
+        # offered the whole registry -- the second machine's.
+        def listed(rows):
+            return {alias for row in rows for alias in row['aliases']}
         self.assertEqual([x['model'] for x in self.c.status()['offline_services']],
-            ['qwen3.8-flash-next-iq3_s', STRATA_DAISY])
+            [ARM, 'qwen3.8-flash-next-iq3_s', STRATA_DAISY])
         self.c.transition(self.SOLO)
         status = self.c.status()
         self.assertTrue(status['ready'])
-        self.assertNotIn('nighttime', [a for x in status['offline_services'] for a in x['aliases']])
+        self.assertEqual(listed(status['offline_services']), {'arm', 'daisy'})
+        self.assertFalse(listed(status['offline_services']) & {'local-active', 'daytime', 'nighttime'},
+            'A configuration that answers a name from the one model it loads may not declare that name '
+            'offline: a client holding it is being served')
         [service] = status['services']
         self.assertEqual(service['service'], STRATA_SOLO)
 

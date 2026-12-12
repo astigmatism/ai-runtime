@@ -22,9 +22,11 @@ import uuid
 from unittest.mock import patch
 
 import test_controller as fixture
-from models import CODING_Q6K, STRATA_DAISY, STRATA_SOLO
-from runtime.config import read, render
+from models import ARM as ARM_ID, CODING as CODING_ID, CODING_Q6K, EVERYDAY as EVERYDAY_ID, STRATA_DAISY, \
+    STRATA_SOLO
+from runtime.config import REGISTRY_FILE, read, render
 from runtime.controller import Controller
+from runtime.profiles import retire
 from runtime.operations import Operations, OperationError, public_operation
 from runtime.system import atomic_json
 from runtime.web import public_status
@@ -34,6 +36,9 @@ import test_publication as publication_fixture
 ROOT = Path(__file__).resolve().parents[1]
 SERVED = 'The last-known-good configuration is serving and requests are open.'
 BOTH = ['qwen38-daytime', 'qwen38-nighttime']
+# The arm of the Q8 pair beside the row that is serving: the experiment published under a service ID of
+# its own, and so the one configuration a retirement can take out of service without moving a launch.
+ARM, CODING = 'qwen27b-q8-pair-arm', 'qwen27b-q8-pair'
 
 
 class RemoteRouterRestorationTests(unittest.TestCase):
@@ -403,6 +408,55 @@ class RestorationTests(unittest.TestCase):
         self.assertEqual(published['configuration']['id'], 'qwen27b-q8-pair')
         self.assertEqual(published['models'][0]['display_name'], 'Workhorse')
         self.assertEqual(published['models'][0]['model'], 'qwen3.8-27b-q8_0-tensor-next')
+
+    def router_document(self):
+        return json.loads((self.state / 'router' / 'active-model.json').read_text())
+
+    def test_a_restoration_does_not_publish_a_service_id_the_machine_took_out_of_service(self):
+        # The alias above and this are the same rule twice: a restoration puts a release back exactly as it
+        # was measured, and tells the household what this machine is now. Here the machine retired the arm
+        # of the Q8 pair -- an experiment published under a service ID of its own -- and the host then came
+        # back onto an older release, whose receipt was written while `arm` was still offered. The catalog
+        # that goes out with the restored backends must not carry that row, because a row saying an ID is
+        # *temporarily* offline is a promise that it comes back, and after a retirement there is no
+        # configuration here it would come back from.
+        home = machine.home(self.state / 'profiles')  # a retirement writes, so it writes in a home of its own
+        # ...and the machine has to say which machine it is: a retirement reads through every configuration
+        # this machine offers, and a host that states nothing is offered the bodies written for another
+        # machine's cards, which is a refusal about someone else's GPUs.
+        self.c.host = machine.stating(self.c.host, home, host_id='rosalina')
+        atomic_json(self.state / 'host.json', self.c.host)
+        # The fixture patched `prepare` on the controller it built; a controller reading the home this
+        # machine now states needs the same courtesy, and container arithmetic is not what this is about.
+        with patch.object(Controller, 'prepare', lambda *args, **kwargs: None):
+            self.c = Controller(ROOT / 'config', self.state, 'a' * 40, self.system)
+            serving = render(ROOT / 'config', self.c.host, CODING)
+            atomic_json(self.state / 'active.json', {'revision': 'a' * 40, 'image': 'old-image',
+                'bundle': serving})
+            self.c.publish(serving)
+            self.assertEqual([row['aliases'] for row in self.router_document()['offline_services']], [['arm']],
+                'while the arm is offered, every other configuration of this machine declares its ID offline')
+            retire(ROOT / 'config', self.state, self.c.host, ARM, CODING)
+            # A failed first deployment of a new revision: no receipt of a release that ever served, and
+            # beside it the record of the one before -- measured while the arm was still offered.
+            (self.state / 'active.json').unlink()
+            atomic_json(self.state / 'previous.json', {'revision': 'a' * 40, 'image': 'older-image',
+                'bundle': serving})
+            self.strand_the_backend()
+            self.assertEqual([row['aliases'] for row in
+                    self.c.last_known_good()['bundle']['catalog']['offline_services']], [['arm']],
+                'the release this restoration reads back is the stale one, which is the point')
+            result = self.c.restore_last_known_good()
+        self.assertTrue(result['restored'])
+        published = self.router_document()
+        self.assertEqual(published['configuration']['id'], CODING)
+        self.assertEqual([model['model'] for model in published['models']], [CODING_ID, EVERYDAY_ID],
+            'the restored release is published whole: what it loads is what it says it loads')
+        self.assertEqual(published['offline_services'], [], 'and the retired service ID is not in it, '
+            'offline or otherwise: a client holding `arm` is refused by name and pointed at ' + CODING +
+            ', which is what the retirement promised, rather than a 503 that says "later"')
+        self.assertEqual(read(home / REGISTRY_FILE)['retired'][ARM], CODING, 'a restoration restores a '
+            'release, not a record: the retirement the machine made is still the retirement it made')
 
     def test_slow_router_snapshot_is_read_once_and_refreshed_on_the_next_poll(self):
         real = self.system.http

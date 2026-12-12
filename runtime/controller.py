@@ -23,7 +23,7 @@ from . import provision as provision_tool
 from .config import (ALIASES_FILE, ALIASES_VERSION, PAIR_GROUPS,
     available_profiles, catalog_names, clean_alias, configurations_for, default_profile, digest,
     gpu_architectures, host_display_name, host_id, model_id, models_of, nameable_models, profile_body,
-    read, read_aliases, render, require, resolve_profile, router_target, service_engine)
+    read, read_aliases, registry_summaries, render, require, resolve_profile, router_target, service_engine)
 from .power import Power
 from .system import System, atomic_json, future, lock, now
 
@@ -1202,11 +1202,34 @@ class Controller:
         observed = self.observe(bundle)
         require(all(x['healthy'] for x in observed.values()), 'Refusing to publish an unverified backend catalog')
         catalog = copy.deepcopy(bundle['catalog'])
+        aliases = self.aliases()[0]
+        # A published document describes this machine as it stands, so it may not name a service ID this
+        # machine no longer offers. The offline list of a stored bundle was true of the record as at the
+        # moment it was rendered, and taking a configuration out of service is precisely the event that makes
+        # one of its rows false: a retired configuration's own ids are not offline here, they are ids this
+        # machine never had, and publishing them would have a router 503 SERVICE_OFFLINE a name it should
+        # refuse by name and point at its replacement. Every fresh render recomputes the list, so what this
+        # catches is a document read back out of a receipt -- a restoration of a release applied before the
+        # retirement, an announcement that raced it -- and the answer is the same for all of them.
+        #
+        # The record is asked and not insisted on. A machine coming back is not the moment to publish nothing
+        # because its own registry could not be read, and publication of the document in hand beats silence.
+        if 'offline_services' in catalog:
+            try:
+                offered = {alias for summary in registry_summaries(self.config_dir, self.host, aliases).values()
+                    for alias in summary['service_ids']}
+            except Exception:
+                offered = None
+            if offered is not None:
+                catalog['offline_services'] = [{**entry,
+                    'aliases': [alias for alias in entry['aliases'] if alias in offered]}
+                    for entry in catalog['offline_services']
+                    if any(alias in offered for alias in entry['aliases'])]
         # The name is stamped here and not baked into the bundle: a restoration and a re-announcement
         # publish the document they were handed, and a machine that had been renamed in the meantime
         # would otherwise put the old name back and keep it, because publication is an event and a
         # successful record of a stale name is never retried.
-        names = catalog_names(self.config_dir, self.host, self.aliases()[0], bundle['profile'])
+        names = catalog_names(self.config_dir, self.host, aliases, bundle['profile'])
         for entry in catalog.get('offline_services', []):
             entry['display_name'] = names.get(entry['model'], entry['display_name'])
         for entry in catalog['models']:

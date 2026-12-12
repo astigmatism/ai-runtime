@@ -12,16 +12,26 @@ The refusal cases get as much room as the success case, because a refusal is wha
 workload and a rename an operator wrote years ago. The success case is checked the way an operator would
 check it on the box: every configuration the machine still offers renders to what it rendered before, so
 nothing was drained to take a definition out of a directory.
+
+What "renders to what it rendered before" means is now a statement about the launch, and the difference
+matters. `config_sha256` covers the whole bundle, published catalog included, and one field of that catalog
+-- `offline_services` -- is a statement about every configuration this machine offers, so retiring the one
+configuration that publishes a service ID of its own moves the digest of a launch that did not move at all.
+The launch is held to equality and named by field when it moves; the published list is held to a rule, and
+the machine restates its own receipt to match it. Both cases are here: the retirement that changes nothing
+a client can ask for, and the one that lets go of an ID.
 """
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import machine
+from models import ARM as ARM_ID, CODING as CODING_ID
 from runtime import profiles
 from runtime.config import (PROFILES_VERSION, REGISTRY_FILE, available_profiles, configurations_for,
-    default_profile, read, render, resolve_profile, unknown_profile)
+    default_profile, model_id, read, render, resolve_profile, unknown_profile)
 from runtime.system import atomic_json
 
 YARN = 'flash-next-strata-solo-thinking-recovery-cache-yarn'
@@ -30,6 +40,10 @@ RECOVERY = 'flash-next-strata-solo-thinking-recovery'
 ROSALINA, DAISY = 'rosalina', 'daisy'
 CODING = 'qwen27b-q8-pair'
 CODING_Q6K = 'qwen27b-q6k-pair'
+# The experiment: the row in service published under a service ID of its own, which makes it the first
+# configuration of this fixture whose service IDs belong to no other row -- the one a retirement can let go
+# of without touching a launch.
+ARM = 'qwen27b-q8-pair-arm'
 EVERYDAY = 'everyday'
 TWO_CARD_SOLO = 'flash-next-strata-two-card-iq3-s'
 TWO_CARD_QUIET = 'flash-next-strata-two-card-iq4-xs'
@@ -67,6 +81,10 @@ class MachineKeepingItsConfigurations(unittest.TestCase):
 
     def digests(self, config, host):
         return {name: render(config, host, name)['config_sha256'] for name in configurations_for(config, host)}
+
+    def rendered(self, config, host):
+        """Every configuration this machine offers, whole, as it renders at this moment."""
+        return {name: render(config, host, name) for name in configurations_for(config, host)}
 
     def test_the_record_and_the_bodies_beside_it_are_what_the_audit_reports(self):
         config, state, home, host = self.deployment()
@@ -170,7 +188,8 @@ class MachineKeepingItsConfigurations(unittest.TestCase):
         kept_body = body.read_bytes()
         result = profiles.retire(config, state, host, YARN, YARN_REPLACEMENT)
         self.assertEqual(result['act'], {'retired': YARN, 'replacement': YARN_REPLACEMENT,
-            'carried_retirements': [], 'default_followed_replacement': False}, 'this machine stated no '
+            'carried_retirements': [], 'default_followed_replacement': False, 'model_bodies': []},
+            'this machine stated no '
             "default of its own and its first configuration is not the one being retired, so nothing had "
             "to move; nothing was retired into what was taken out of service, so no row had to be carried")
         self.assertEqual(result['running'], CODING)
@@ -207,6 +226,204 @@ class MachineKeepingItsConfigurations(unittest.TestCase):
         self.assertEqual([entry['profile'] for entry in profiles.audit(config, host, state)['offers']],
             [name for name in offered if name != YARN],
             'the listing an operator reads after a retirement is the record it just wrote')
+
+    def test_a_retirement_lets_go_of_a_service_id_this_machine_offered_from_one_row_only(self):
+        """The case the digest-equality proof could not see, and what replaced it.
+
+        The arm of the Q8 pair is this fixture machine's one experiment: the same launch as the row in
+        service, published under a service ID -- `arm` -- that no other configuration of this machine
+        publishes. So while it is offered, every other configuration here carries a row saying `arm` is
+        someone's ID and not this launch's, and taking the arm out of service is the act that removes that
+        row. It moves the bundle the machine is running renders to, and it moves nothing that runs: the
+        launch is held to equality, the published list is held to a rule, and the answer says which IDs
+        left and which of the machine's own documents were restamped to agree with it.
+        """
+        config, state, home, host = self.deployment()
+        before_all = self.rendered(config, host)
+        active = self.running(state, config, host, CODING)
+        atomic_json(state / 'publication.json', {'published_at': '2026-12-11T04:00:00Z',
+            'runtime_revision': 'b' * 40, 'configuration': CODING,
+            'sinks': [{'name': 'local', 'kind': 'file', 'written_at': '2026-12-11T04:00:00Z'}]})
+        offered = {row['model']: row['aliases']
+            for row in before_all[CODING]['catalog']['offline_services']}
+        self.assertEqual(offered, {ARM_ID: ['arm']}, 'the arm is the one configuration here whose service '
+            'IDs belong to no other row, which is what this retirement is about')
+        result = profiles.retire(config, state, host, ARM, CODING)
+        # The delta, beside the drain, per service ID: which IDs stopped being answerable, the row each one
+        # travelled in, and the retirement that took it. This is the act, not a side effect of it.
+        self.assertEqual(result['offline_services'], {'moved': True,
+            'left': {'arm': {'model': ARM_ID, 'retired': ARM}}, 'gained': []})
+        self.assertEqual(result['drain'], 'none', 'an ID leaving the list costs a launch nothing; the '
+            'configuration that answered it was not the one running')
+        self.assertEqual(result['act']['model_bodies'], [], 'the arm is its own model body, and the model '
+            'it loads beside itself is the night resident a dozen configurations mount')
+        after = self.rendered(config, host)
+        # What the proof holds a retirement to, stated where a launch can be checked rather than in a
+        # digest: for every configuration this machine still offers, everything the bundle says apart from
+        # the offline list is byte-for-byte what it said before, and the whole-bundle digest moved because
+        # the published catalog did. That is the difference between a receipt that has drifted and a
+        # machine that has restated one field of what it offers.
+        self.assertEqual({name: launch_of(bundle) for name, bundle in after.items()},
+            {name: launch_of(bundle) for name, bundle in before_all.items() if name != ARM})
+        self.assertNotEqual(after[CODING]['config_sha256'], active, 'the receipt moved with the published '
+            'catalog, which is the whole reason the machine restates it instead of leaving it behind')
+        self.assertEqual([row['model'] for row in after[CODING]['catalog']['offline_services']], [],
+            'with the arm gone, this machine offers `arm` from nowhere: a client holding it is refused by '
+            'name, and a router that asks is told the host does not offer it rather than that it is down')
+        self.assertFalse((home / (ARM + '.json')).exists())
+        self.assertEqual(read(home / REGISTRY_FILE)['retired'][ARM], CODING)
+        # And the machine is left agreeing with itself. `active.json` is the receipt of the release that is
+        # serving, and it now holds the bundle the machine publishes; every field of it that is not the
+        # bundle -- the revision, the image, when it was applied -- is handed back exactly as it was read,
+        # because a receipt rewritten from the part of itself that was interesting has stopped being a
+        # receipt. Nothing here needed a hand edit, and `runtime check`, the update gate, a restoration and
+        # a no-op re-apply all read the digest that was just restamped.
+        recorded = read(state / 'active.json')
+        self.assertEqual(recorded['bundle'], after[CODING])
+        self.assertEqual({key: recorded[key] for key in ('revision', 'image', 'applied_at')},
+            {'revision': 'b' * 40, 'image': 'local/ai-runtime:git-' + 'b' * 40,
+                'applied_at': '2026-10-28T04:00:00Z'})
+        self.assertEqual(result['receipt']['restamped'], 'active.json')
+        self.assertEqual(result['receipt']['config_sha256'], {'was': active,
+            'now': after[CODING]['config_sha256']})
+        # Nobody has been told yet, and saying so is not this act's job: the publication record is cleared,
+        # which is the condition the loop that publishes already treats as news to tell. `retire-profile`
+        # still builds no controller and asks no backend anything; `runtime publish` remains the way to say
+        # it this minute.
+        self.assertFalse((state / 'publication.json').exists())
+        self.assertIn('cleared', result['receipt']['publication'])
+
+    def test_a_retirement_that_changed_nothing_published_leaves_the_receipt_and_the_record_alone(self):
+        # The other half of the same rule, and the reason the restamp is not a blanket rewrite: a
+        # configuration whose every service ID another configuration also publishes leaves the published
+        # list where it was, so the receipt already states what the machine publishes and there is nothing
+        # to clear. `drain: none` and an untouched machine, which is what the 2026-10-29 retirement on
+        # Rosalina actually was.
+        config, state, home, host = self.deployment()
+        active = self.running(state, config, host, CODING)
+        atomic_json(state / 'publication.json', {'published_at': '2026-10-29T04:00:00Z',
+            'runtime_revision': 'b' * 40, 'configuration': CODING,
+            'sinks': [{'name': 'local', 'kind': 'file', 'written_at': '2026-10-29T04:00:00Z'}]})
+        result = profiles.retire(config, state, host, YARN, YARN_REPLACEMENT)
+        self.assertEqual(result['offline_services'], {'moved': False, 'left': {}, 'gained': []})
+        self.assertEqual(result['receipt'], {'restamped': None, 'config_sha256': None,
+            'publication': 'unchanged: the published catalog did not move'})
+        self.assertEqual(read(state / 'active.json')['bundle']['config_sha256'], active)
+        self.assertTrue((state / 'publication.json').exists(), 'a machine that has told everyone what is '
+            'serving, and has changed nothing a client can ask for, has nothing left to tell')
+
+    def test_a_retirement_that_published_nothing_refuses_before_anything_is_recorded_as_running(self):
+        # Nothing recorded as running is not the same as nothing changed: a machine with no release has
+        # published no offline list to move, and the honest answer is `None` next to the delta rather than
+        # a `False` that claims it checked.
+        config, state, home, host = self.deployment()
+        result = profiles.retire(config, state, host, ARM, CODING)
+        self.assertEqual(result['offline_services'], {'moved': None, 'left': {}, 'gained': []})
+        self.assertIsNone(result['receipt']['restamped'])
+        self.assertIn('nothing is recorded as running', result['receipt']['publication'])
+        self.assertFalse((state / 'active.json').exists(), 'the act does not write a release record for a '
+            'machine that never had one')
+        self.assertFalse((home / (ARM + '.json')).exists())
+        self.assertEqual(read(home / REGISTRY_FILE)['retired'][ARM], CODING)
+
+    def test_a_retirement_that_would_move_the_running_launch_refuses_and_puts_everything_back(self):
+        # Neighbour of the drift refusal, and a different fact: the receipt agreed with the machine before
+        # the write, so nothing was already drifted. What this fixture makes true after the write is that
+        # the running configuration's launch moved -- which no honest retirement of a configuration nobody
+        # else mounts can do today, and precisely the thing this act refuses rather than publishes.
+        config, state, home, host = self.deployment()
+        self.running(state, config, host, CODING)
+        record, body = read(home / REGISTRY_FILE), (home / (ARM + '.json')).read_bytes()
+        receipt = (state / 'active.json').read_bytes()
+        real = profiles.render
+
+        def moved(config_dir, target, profile):
+            bundle = real(config_dir, target, profile)
+            # The machine's own state chooses the lie, not a call counter: while the record still offers the
+            # arm this is the render the drift check wants, and the moment it stops offering it the running
+            # launch grows an environment variable -- a container started differently, and no amount of
+            # "only the catalog moved" about it.
+            if profile == CODING and ARM in configurations_for(config_dir, target):
+                bundle['compose']['services'][CODING_ID].setdefault('environment', {})['LAYER_SPLIT'] = '0,0,0,0'
+            return bundle
+
+        with mock.patch.object(profiles, 'render', moved):
+            with self.assertRaisesRegex(RuntimeError,
+                    'Retiring ' + ARM + ' would change what this machine is running.*compose\.services\.'
+                    + CODING_ID + ' moved.*Only catalog.offline_services is allowed to move'):
+                profiles.retire(config, state, host, ARM, CODING)
+        self.assertEqual(read(home / REGISTRY_FILE), record, 'the record was left edited by a refusal')
+        self.assertEqual((home / (ARM + '.json')).read_bytes(), body, 'the body was left deleted')
+        self.assertEqual((state / 'active.json').read_bytes(), receipt, 'a refusal never restamped the '
+            'receipt, and never rewrote it either')
+        self.assertIn(ARM, configurations_for(config, host))
+
+    def test_a_retirement_refuses_before_writing_a_model_body_nobody_else_would_load(self):
+        # A body in a machine's own directory is either a configuration its record offers or a model one of
+        # them loads, and `machine_registry()` refuses anything else -- which is the right rule reached by
+        # the wrong route when the thing that leaves it stranded is a retirement. The definition of a
+        # measured launch is not this revision's to delete on an analogy, so the operator is asked, before
+        # a byte is written, and the answer names both bodies and the lever.
+        config, state, home, host = self.deployment()
+        trial = machine.load_alone(home, ARM)
+        self.running(state, config, host, CODING)  # ...after the body was added, or the receipt would be
+        # the drifted one and the refusal this case is about would never be reached.
+        record, receipt = read(home / REGISTRY_FILE), (state / 'active.json').read_bytes()
+        bodies = {path.name: path.read_bytes() for path in home.glob('*.json')}
+        with self.assertRaisesRegex(RuntimeError,
+                'Retiring ' + ARM + ' would leave ' + trial + ' in .* with nothing offering it and nothing '
+                'loading it.*runtime registry lists what loads what.*--and-models.*Nothing has been written'):
+            profiles.retire(config, state, host, ARM, CODING)
+        self.assertEqual({path.name: path.read_bytes() for path in home.glob('*.json')}, bodies,
+            'a refusal that is meant to be before the write leaves no file, not even one it meant well by')
+        self.assertEqual(read(home / REGISTRY_FILE), record)
+        self.assertEqual((state / 'active.json').read_bytes(), receipt)
+
+    def test_the_model_bodies_an_operator_named_go_with_the_configuration_and_say_so_in_the_answer(self):
+        config, state, home, host = self.deployment()
+        trial = machine.load_alone(home, ARM)
+        self.running(state, config, host, CODING)
+        trial_id = model_id(read(home / (trial + '.json')))
+        result = profiles.retire(config, state, host, ARM, CODING, and_models=True)
+        self.assertEqual(result['act']['model_bodies'], [trial])
+        self.assertFalse((home / (trial + '.json')).exists())
+        self.assertFalse((home / (ARM + '.json')).exists())
+        # Both IDs leave the published list, and the answer says which row each travelled in: `arm` was the
+        # arm's own service ID, `trial` the definition that was only ever loaded by the arm. A retirement
+        # of one configuration took two service IDs out of what this machine offers, and every one of them
+        # is named rather than discovered by a client.
+        self.assertEqual(result['offline_services'], {'moved': True, 'left': {
+            'arm': {'model': ARM_ID, 'retired': ARM}, 'trial': {'model': trial_id, 'retired': ARM}},
+            'gained': []})
+        # The directory reads again: no body without a configuration offering it or a configuration loading
+        # it, which is the state a refusal exists to keep and `--and-models` exists to reach honestly.
+        audited = profiles.audit(config, host, state)
+        self.assertEqual([entry['body'] for entry in audited['model_bodies']], [EVERYDAY])
+        self.assertNotIn(trial, [entry['profile'] for entry in audited['offers']])
+        self.assertEqual(render(config, host, CODING)['catalog']['offline_services'], [])
+
+    def test_a_retirement_that_cannot_write_its_own_receipt_puts_the_machine_back(self):
+        config, state, home, host = self.deployment()
+        self.running(state, config, host, CODING)
+        record, body = read(home / REGISTRY_FILE), (home / (ARM + '.json')).read_bytes()
+        receipt = (state / 'active.json').read_bytes()
+        real = profiles.atomic_json
+
+        def failing(path, document):
+            if str(path).endswith('active.json'):
+                raise OSError(28, 'No space left on device')
+            return real(path, document)
+
+        with mock.patch.object(profiles, 'atomic_json', failing):
+            with self.assertRaisesRegex(RuntimeError, 'Retiring ' + ARM + ' is refused: .*No space left on '
+                    'device.*back where they were.*still offering'):
+                profiles.retire(config, state, host, ARM, CODING)
+        # The record and the body come back; the receipt was never written, so there is nothing of its own
+        # to undo -- which is the property `atomic_json` buys: a failed write leaves the file it names
+        # holding what it held, and an undo that rewrote it would be an undo inventing a state.
+        self.assertEqual(read(home / REGISTRY_FILE), record)
+        self.assertEqual((home / (ARM + '.json')).read_bytes(), body)
+        self.assertEqual((state / 'active.json').read_bytes(), receipt)
 
     def test_the_rows_that_pointed_at_a_retired_configuration_follow_it_to_its_successor(self):
         config, state, home, host = self.deployment()
@@ -382,6 +599,19 @@ def audited_starts_on(config, host):
     gave before it was asked, so the expectation is the machine's own answer and not a name written here.
     """
     return profiles.audit(config, host)['starts_on']
+
+
+def launch_of(bundle):
+    """Everything a bundle says apart from the list of service IDs nothing here answers.
+
+    The containers, their arguments, mounts, images and reserved cards, the manifest, what the models are
+    called: this is what a retirement may not move, and stating the projection -- rather than comparing two
+    digests and waving at the difference -- is what keeps the test honest about what it proved. It reaches
+    the same place `runtime.config.launch_sha256` does by taking the one field out instead of calling the
+    function that does it, which is the point: a test that borrowed the rule would only restate it.
+    """
+    return {key: ({k: v for k, v in value.items() if k != 'offline_services'} if key == 'catalog' else value)
+        for key, value in bundle.items() if key != 'config_sha256'}
 
 
 if __name__ == '__main__':

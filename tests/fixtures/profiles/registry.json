@@ -3,6 +3,7 @@
   "profiles": [
     "qwen27b-q8-pair",
     "qwen27b-q6k-pair",
+    "qwen27b-q8-pair-arm",
     "flash-next-strata-solo-thinking-recovery",
     "flash-next-strata-solo-thinking-recovery-cache",
     "flash-next-strata-solo-thinking-recovery-cache-yarn",

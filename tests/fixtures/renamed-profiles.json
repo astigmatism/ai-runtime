@@ -62,5 +62,11 @@
     "compose_sha256": "478e26161b201152b220babd4379fcee61aa0e029f9224351c74e1ed20372a7a",
     "coding_service_sha256": "de30a918f839c45b65108e0f05057e52e875881f6d267257c8e9cbc743dfc30b",
     "note": "New on 2026-10-25, not a rename: the IQ3_S tier on the second machine, measured at 6.6 % below IQ3_XXS for 87.69 % top-1 against 84.46 %, and the first configuration here whose second artifact is a hardlink to another tier's PLE shard rather than a second copy. Re-pinned on 2026-10-27: the tag that machine runs was rebuilt to carry this house's entry point, so its configurations finally state a refusal direction, a sampling preset, a tool-call recovery and a PLE table that nothing on that machine had been reading, and the launch moved with them."
+  },
+  "qwen27b-q8-pair-arm": {
+    "previous_id": null,
+    "note": "Not a rename: added 2026-12-12 as this fixture machine's experiment, the Q8 pair's launch published under the service ID `arm` so that a configuration exists here whose service IDs belong to no other row. It is the first thing `offline_services` has had to report, and the ID a retirement leaves with nobody offering it, so its launch is pinned for the same reason every row here is pinned: a configuration that was never renamed must not have moved either, and taking it out of service is proved against the digests of the launches that stay.",
+    "coding_service_sha256": "5b80058e70c2c8a64aa9b1cd1a6cd565d83ee424b31fd29fd01fc7b266622581",
+    "compose_sha256": "7dee9aaa775297070619a6bd8af1b11dbec7796cf819333c065ee58e02da69a5"
   }
 }

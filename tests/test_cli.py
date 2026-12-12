@@ -22,6 +22,7 @@ from unittest import mock
 
 import machine
 from runtime import __main__ as cli
+from runtime import profiles
 from runtime.config import read
 from runtime.system import atomic_json
 
@@ -232,6 +233,8 @@ class MachineConfigurationActionsTests(unittest.TestCase):
     """
     YARN = 'flash-next-strata-solo-thinking-recovery-cache-yarn'
     YARN_REPLACEMENT = 'flash-next-strata-solo-thinking-recovery-cache'
+    ARM = 'qwen27b-q8-pair-arm'
+    ARM_ROW = 'qwen27b-q8-pair'
     RENAMED = 'qwen27b-q6k-with-nighttime'
     RENAMED_ONTO = 'qwen27b-q6k-pair'
 
@@ -284,10 +287,35 @@ class MachineConfigurationActionsTests(unittest.TestCase):
         result = self.run_cli(['retire-profile', '--profile', self.YARN, '--replacement',
             self.YARN_REPLACEMENT], config, state)
         self.assertEqual(result['act'], {'retired': self.YARN, 'replacement': self.YARN_REPLACEMENT,
-            'carried_retirements': [], 'default_followed_replacement': False})
+            'carried_retirements': [], 'default_followed_replacement': False, 'model_bodies': []})
         self.assertEqual(result['drain'], 'none')
+        # What the operator reads on the box, from a retirement that changed nothing a client asks for:
+        # no service ID left the published list, so no document of the machine's needed restating.
+        self.assertEqual(result['offline_services'], {'moved': None, 'left': {}, 'gained': []},
+            'this machine has nothing recorded as running, and the answer says so rather than claiming it '
+            'checked a published catalog that was never published')
+        self.assertIsNone(result['receipt']['restamped'])
         self.assertFalse((home / (self.YARN + '.json')).exists())
         self.assertEqual(read(home / 'registry.json')['retired'][self.YARN], self.YARN_REPLACEMENT)
+
+    def test_retire_profile_passes_on_the_models_the_operator_told_it_to_take_too(self):
+        # `--and-models` is a decision about a definition, and all the command line does with it is carry it
+        # to the act: whether a body may go, and what is said when it may not, is the retirement's own rule
+        # and is tested where a machine's files are the subject. What this tests is that the flag arrives,
+        # and that the machine answering it still built no backend to ask a record what a record says.
+        config, state, home = self.deployment()
+        with mock.patch.object(profiles, 'retire', wraps=profiles.retire) as act:
+            result = self.run_cli(['retire-profile', '--profile', self.ARM, '--replacement', self.ARM_ROW,
+                '--and-models'], config, state)
+        self.assertTrue(act.call_args.kwargs['and_models'])
+        self.assertEqual(result['act']['retired'], self.ARM)
+        self.assertEqual(result['act']['model_bodies'], [], 'the arm is its own model body and the model it '
+            'loads beside itself belongs to the night resident, so there was nothing extra to take')
+        # ...and the flag is not a default the command line supplies on its own.
+        with mock.patch.object(profiles, 'retire', wraps=profiles.retire) as act:
+            self.run_cli(['retire-profile', '--profile', self.YARN, '--replacement',
+                self.YARN_REPLACEMENT], config, state)
+        self.assertFalse(act.call_args.kwargs['and_models'])
 
     def test_the_replacement_is_resolved_the_way_a_name_typed_at_a_keyboard_is(self):
         # An operator types the name they have always typed. The retirement writes what the machine's own
