@@ -135,6 +135,17 @@ With `.state/host.json` naming the machine (`host_id`, `gpu_architectures`, the 
 
 ## A machine's own configurations
 
+A model body may set `text_gpu_uuids` to an ordered, nonempty list of distinct UUIDs from its
+declared text GPU group. A solo model with `gpu_group` set to `all` may select across groups.
+Omitting the field retains the existing group placement. The host inventory stays the same across
+switches. Selected models must have disjoint text reservations and the shared vision GPU must
+stay outside every text selection. A solo model still runs alone when it leaves a card free.
+
+For a Strata profile, derive `--gpus` and the profile’s text-only `CUDA_VISIBLE_DEVICES` from
+the PCI order of the **reserved** cards when the host declares `bus_order`. For example, with
+the vision GPU first and three text cards following, both profile values are `1,2,3`. The runtime
+adds the vision card to container visibility and places the encoder at index zero.
+
 A configuration is a measured launch, and a measurement belongs to the machine that took it. Which
 configurations exist on a machine is therefore a fact about that machine, in the same category as its card
 UUIDs, its model root, its router address, and an operator's names for its models: it lives in the

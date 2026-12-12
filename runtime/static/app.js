@@ -46,6 +46,7 @@ const titleOf = config => modelsOf(config).map(nameOf).join(' + ') || nameOf(con
    that answers `nighttime`. */
 const handleOf = model => (model?.service_ids || [])[0] || model?.model || model?.profile || 'model';
 const gpuList = entry => entry?.gpu_names?.length ? entry.gpu_names.join(' + ')
+  : Array.isArray(entry?.text_gpu_uuids) ? entry.text_gpu_uuids.join(' + ')
   : entry?.exclusive ? ownsTextGpus() : 'GPUs unavailable';
 // A machine with one model is not "both models ready", and a page that says it has read the machine
 // wrong: how many models a host runs is a fact about the configuration, not a fact about pages.
@@ -65,11 +66,8 @@ const context = tokens => Number.isFinite(tokens) ? `${tokens / 1024}K context` 
 /* ------------------------------------------------------------------ the machine, as a set of cards */
 const inventory = () => status?.host?.gpu_inventory || {text: [], vision: null};
 const cards = () => [...(inventory().text || []), ...(inventory().vision ? [inventory().vision] : [])];
-/* Owners keyed by GPU UUID: which model has the card. Two facts of very different strength feed it —
-   the running services say what is placed now by UUID, a registry entry says what a switch would
-   place by the GPU group it names, which is the same order the host declares its cards in. A model
-   that owns every card takes all of them, which is why ownership is computed per model and not per
-   half of a pair. */
+/* Live ownership comes from the running service. A preview uses the model's explicit text UUIDs
+   when present, or its group placement for earlier profiles. */
 const ofModel = (profile, service) => modelFor(profile, service.model)
   || {model: service.model, display_name: service.name, service_ids: [], gpu_names: service.gpu_names};
 const placementNow = () => {
@@ -87,7 +85,9 @@ function placementOf(config) {
   const owners = {};
   modelsOf(config).forEach((model, index) => {
     for (const card of inventory().text) {
-      if (model.exclusive || (model.gpu_group && card.group === model.gpu_group)) {
+      const assigned = Array.isArray(model.text_gpu_uuids)
+        ? model.text_gpu_uuids.includes(card.uuid) : model.exclusive || card.group === model.gpu_group;
+      if (assigned) {
         owners[card.uuid] = {model, index};
       }
     }
@@ -121,8 +121,8 @@ function cardNode(card, owner, preview = false) {
   // service, and a preview has none, so a preview tile says only what a configuration puts there.
   const detail = owner?.vision
     ? 'image encoder' + (owner.shared === undefined ? '' : owner.shared ? ' · shared' : ' · exclusive')
-    : owner ? (owner.model.exclusive ? 'every text card' : 'text cards') : 'free';
-  add(tile, node('p', preview && !owner ? 'stays free' : detail, 'own'));
+    : owner ? (owner.model.exclusive && !owner.model.text_gpu_uuids ? 'every text card' : 'text cards') : 'free';
+  add(tile, node('p', detail, 'own'));
   /* A preview has no power state to show: a rung is what the driver is doing to this card right now,
      and a promise about next week's models does not change it. */
   if (!preview) add(tile, powerRow(card));
@@ -422,7 +422,7 @@ function renderHeader() {
   // One line that says what the machine is doing with its cards, in the machine's own terms: which
   // models, how many, and how much of the silicon they are using.
   const models = modelsOf(active);
-  const whole = models.filter(m => m.exclusive).length;
+  const whole = models.some(m => m.exclusive && !m.text_gpu_uuids);
   const detail = models.length
     ? `${active.profile} · ${models.length} model${models.length === 1 ? '' : 's'}`
       + (whole ? ` · one of them uses ${ownsTextGpus()}`

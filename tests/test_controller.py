@@ -860,6 +860,38 @@ class ExclusiveProfileTests(unittest.TestCase):
         """
         return self.system.inspect(DAY)['Config']['Env']
 
+    def test_switch_three_and_four_text_cards_and_restore_after_a_failed_load(self):
+        home = machine.home(self.state / 'profiles')
+        self.c.host['profiles_dir'] = str(home)
+        variant = self.SOLO + '-3gpu'
+        body = read(home / (self.SOLO + '.json'))
+        text = [*self.c.host['gpu_ids']['daytime'], *self.c.host['gpu_ids']['nighttime']]
+        body.update(id=variant, models=[variant], text_gpu_uuids=text[:3])
+        body['arguments']['--gpus'] = '0,1,2'
+        body['container']['environment']['CUDA_VISIBLE_DEVICES'] = '0,1,2'
+        atomic_json(home / (variant + '.json'), body)
+        registry = read(home / 'registry.json')
+        registry['profiles'].append(variant)
+        atomic_json(home / 'registry.json', registry)
+
+        def assert_placement(profile, cards):
+            active = self.c.load('active.json')['bundle']
+            self.assertEqual(active['profile'], profile)
+            name = active['manifest']['services'][0]['container_name']
+            live = self.system.inspect(name)['HostConfig']['DeviceRequests'][0]['DeviceIDs']
+            self.assertEqual(live, [*cards, self.c.host['vision_gpu_id']])
+            self.assertEqual(self.c.status()['services'][0]['gpu_ids'], cards)
+            self.assertTrue(self.c.serving())
+
+        for profile, cards in [(self.SOLO, text), (variant, text[:3]), (self.SOLO, text)]:
+            self.c.transition(profile)
+            assert_placement(profile, cards)
+        self.system.failed_ups = 1
+        with self.assertRaisesRegex(RuntimeError, 'Deployment failed'):
+            self.c.transition(variant)
+        self.assertEqual(self.c.load('transaction.json')['phase'], 'recovered')
+        assert_placement(self.SOLO, text)
+
     def test_switch_to_one_model_stops_every_model_the_target_does_not_name(self):
         day = self.system.inspect(DAY)['Id']
         result = self.c.transition(self.SOLO)

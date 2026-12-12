@@ -468,7 +468,7 @@ class ConfigurationTests(unittest.TestCase):
                     # A model that owns every text GPU cannot be named beside another one: the
                     # configuration would be promising two launches that each need the whole machine.
                     (SOLO, {'models': [SOLO, EVERYDAY_FILE]},
-                        'owns every text GPU of this host, so no other model can be loaded beside it', SOLO),
+                        'is exclusive, so no other model can be loaded beside it', SOLO),
                     # And the things a configuration names have to be models: a configuration in that
                     # list is a decision, not something to load.
                     ('qwen27b-q8-pair', {'models': ['qwen27b-q8-pair', SOLO]},
@@ -584,6 +584,72 @@ class ConfigurationTests(unittest.TestCase):
             model = bundle['catalog']['models'][0]
             self.assertEqual((model['exclusive'], model['vision_device'], model['text_gpu_uuids']),
                 (True, 'CUDA0', [*three['gpu_ids']['daytime'], *three['gpu_ids']['nighttime']]))
+
+    def test_three_text_cards_and_a_low_bus_vision_card_share_the_four_card_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, _ = machine.tree(Path(tmp))
+            host = machine.stating(vision_host(), home)
+            day = host['gpu_ids']['daytime']
+            night = host['gpu_ids']['nighttime']
+            host['bus_order'] = [VISION, *day, night[1], night[0]]
+            selected = [*day, night[0]]
+            original = read(home / (SOLO + '.json'))
+            def save(body, ordinals):
+                body['arguments']['--gpus'] = ordinals
+                body['container']['environment']['CUDA_VISIBLE_DEVICES'] = ordinals
+                atomic_json(home / (body['id'] + '.json'), body)
+            save(original, '1,2,3,4')
+            before = render(config, host, SOLO)['compose']
+            variant = SOLO + '-3gpu'
+            body = copy.deepcopy(original)
+            body.update(id=variant, models=[variant], text_gpu_uuids=selected)
+            save(body, '1,2,3')
+            registry = read(home / 'registry.json')
+            registry['profiles'].append(variant)
+            atomic_json(home / 'registry.json', registry)
+
+            bundle = render(config, host, variant)
+            cfg = bundle['compose']['services'][STRATA_SOLO]
+            model = bundle['catalog']['models'][0]
+            self.assertEqual(cfg['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                [*selected, VISION])
+            self.assertEqual((cfg['environment']['GPUS'], cfg['environment']['VISION_DEVICE'],
+                cfg['environment']['CUDA_VISIBLE_DEVICES']), ('1,2,3', '0', '0,1,2,3'))
+            self.assertEqual(model['text_gpu_uuids'], selected)
+            self.assertEqual(model['gpu_names'], [*host['gpu_names']['daytime'], host['gpu_names']['nighttime'][0]])
+            summary = next(e for e in available_profiles(config, host)['selectable'] if e['profile'] == variant)
+            self.assertEqual(summary['models'][0]['text_gpu_uuids'], selected)
+            self.assertEqual(summary['models'][0]['gpu_names'], model['gpu_names'])
+            self.assertEqual(render(config, host, SOLO)['compose'], before)
+            for invalid in ([], None, 'CUDA1', [day[0], day[0]], [VISION], ['unknown'], [{}]):
+                with self.subTest(selection=invalid):
+                    body['text_gpu_uuids'] = invalid
+                    save(body, '1,2,3')
+                    with self.assertRaisesRegex(RuntimeError, 'text_gpu_uuids'):
+                        render(config, host, variant)
+                    self.assertEqual(render(config, host, SOLO)['compose'], before)
+
+    def test_explicit_single_card_in_a_paired_argv_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, host = machine.tree(Path(tmp))
+            path = home / 'qwen27b-q8-pair.json'
+            body = read(path)
+            card = host['gpu_ids']['daytime'][1]
+            body['text_gpu_uuids'] = [card]
+            body['arguments'].update({'--device': 'CUDA0', '--tensor-split': '1',
+                '--spec-draft-device': 'CUDA0'})
+            atomic_json(path, body)
+            for inventory, devices in [(host, [card]), (vision_host(host), [card, VISION])]:
+                bundle = render(config, inventory, body['id'])
+                first = bundle['compose']['services'][CODING]
+                self.assertEqual(first['deploy']['resources']['reservations']['devices'][0]['device_ids'], devices)
+                self.assertEqual(first['environment']['CUDA_VISIBLE_DEVICES'], ','.join(devices))
+                if len(devices) == 2:
+                    self.assertEqual(bundle['catalog']['models'][0]['vision_device'], 'CUDA1')
+            body['text_gpu_uuids'] = [host['gpu_ids']['nighttime'][0]]
+            atomic_json(path, body)
+            with self.assertRaisesRegex(RuntimeError, 'configured group'):
+                render(config, host, body['id'])
 
     def test_ram_prompt_cache_is_shared_for_daytime_and_lowered_only_for_nighttime(self):
         shared = read(ROOT / 'config/shared.json')

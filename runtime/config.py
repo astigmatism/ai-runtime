@@ -91,8 +91,7 @@ REGISTRY_FILE = 'registry.json'
 # understand refuses instead of quietly ignoring the fact it was trying to state.
 REGISTRY_FIELDS = ('schema_version', 'profiles', 'renamed', 'retired', 'default_profile')
 PAIR_GROUPS = ('daytime', 'nighttime')
-# The GPU group an exclusive model reserves: every text GPU this host declares, in this order, with
-# nothing else loaded to share them.
+# A model running alone can select from every text group in the host inventory.
 EXCLUSIVE_GROUP = 'all'
 GPU_UUID = r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 # LLM Router's resident-catalog ceiling (RESIDENT_CONTEXT_LIMIT in the router's model-catalog.js).
@@ -695,11 +694,7 @@ def service_engine(bundle, service):
 
 
 def is_exclusive(definition):
-    """Whether this model owns every text GPU this host declares.
-
-    It is a fact about one model and its memory, not about a configuration: a model that needs the
-    whole machine cannot share it, and the configuration that loads it loads nothing else.
-    """
+    """Whether the model must run alone in its configuration."""
     exclusive = definition.get('exclusive', False)
     require(exclusive is True or exclusive is False, definition['id'] + ': exclusive must be true or false')
     if exclusive:
@@ -758,9 +753,18 @@ def gpu_pair(host, group):
 
 
 def text_gpus(host, definition):
-    """Text GPU UUIDs in CUDA order for a configuration that owns the host, or for its own pair."""
+    """Reserve the model's group, or the ordered subset specified in its profile."""
     groups = text_groups(host) if is_exclusive(definition) else (definition['gpu_group'],)
-    return [gpu for group in groups for gpu in gpu_pair(host, group)]
+    available = [gpu for group in groups for gpu in gpu_pair(host, group)]
+    if 'text_gpu_uuids' not in definition:
+        return available
+    selected = definition['text_gpu_uuids']
+    require(isinstance(selected, list) and selected and all(isinstance(gpu, str) for gpu in selected),
+        definition['id'] + ': text_gpu_uuids must be a nonempty list of text GPU UUIDs')
+    require(len(selected) == len(set(selected)), definition['id'] + ': text_gpu_uuids repeats a card')
+    require(all(gpu in available and gpu != host.get('vision_gpu_id') for gpu in selected),
+        definition['id'] + ': text_gpu_uuids must name text GPUs in the configured group')
+    return list(selected)
 
 
 def gpu_names(host, definition):
@@ -768,6 +772,14 @@ def gpu_names(host, definition):
     names = (host or {}).get('gpu_names') or {}
     if not names:
         return []
+    if 'text_gpu_uuids' in definition:
+        # Summaries also describe inactive profiles. An invalid choice is reported by its render gate.
+        by_id = {gpu: label for group, ids in host['gpu_ids'].items()
+            for gpu, label in zip(ids, names.get(group, []))}
+        selected = definition['text_gpu_uuids']
+        if not isinstance(selected, list):
+            return []
+        return [by_id[gpu] for gpu in selected if isinstance(gpu, str) and gpu in by_id]
     groups = text_groups(host) if is_exclusive(definition) else (definition['gpu_group'],)
     return [name for group in groups for name in names.get(group, [])]
 
@@ -1176,39 +1188,46 @@ def service_key(definition):
     return model_id(definition)
 
 
-def vision_devices(host, group, options, draft_on_vision=False):
+def vision_devices(host, group, options, draft_on_vision=False, selected=None):
     """A shared encoder GPU is never a member of either text pair."""
     vision = host.get('vision_gpu_id')
-    if vision is None:
+    if vision is None and selected is None:
         return None
-    require(isinstance(vision, str) and re.fullmatch(GPU_UUID, vision),
-        'vision_gpu_id must be a full GPU UUID')
+    if vision is not None:
+        require(isinstance(vision, str) and re.fullmatch(GPU_UUID, vision),
+            'vision_gpu_id must be a full GPU UUID')
     pairs = host['gpu_ids']
     require(vision not in [gpu for pair in pairs.values() for gpu in pair],
         'Shared vision GPU must be distinct from all text GPUs')
-    order = host.get('cuda_order', {}).get(group)
-    require(isinstance(order, list) and len(order) == 2 and len(set(order)) == 2
-        and set(order) == set(pairs[group]),
-        'cuda_order must explicitly order the two text GPU UUIDs for each group')
-    require(set(options.get('--device', '').split(',')) == {'CUDA0', 'CUDA1'},
-        'Language-model devices must remain CUDA0 and CUDA1')
-    require(len(options.get('--tensor-split', '').split(',')) == 2,
-        'Language-model tensor split must contain exactly two text GPUs')
+    if selected is None:
+        order = host.get('cuda_order', {}).get(group)
+        require(isinstance(order, list) and len(order) == 2 and len(set(order)) == 2
+            and set(order) == set(pairs[group]),
+            'cuda_order must explicitly order the two text GPU UUIDs for each group')
+    else:
+        order = selected
+    indices = [str(i) for i in range(len(order))]
+    text_cuda = ['CUDA' + i for i in indices]
+    require(sorted(options.get('--device', '').split(',')) == sorted(text_cuda),
+        'Language-model devices must list the selected text GPUs: ' + ','.join(text_cuda))
+    require(len(options.get('--tensor-split', '').split(',')) == len(order),
+        'Language-model tensor split must contain one value per text GPU')
     if '--main-gpu' in options:
-        require(options['--main-gpu'] in ('0', '1'), 'Main GPU must remain on a text GPU')
-    if '--spec-draft-device' in options:
+        require(options['--main-gpu'] in indices, 'Main GPU must remain on a text GPU')
+    if '--spec-draft-device' in options and (vision or not draft_on_vision):
         # A profile that declares draft_on_vision_gpu may put its draft beside the shared projectors;
         # the text model itself still never uses the vision GPU.
-        require(options['--spec-draft-device'] in (('CUDA0', 'CUDA1', 'CUDA2') if draft_on_vision else ('CUDA0', 'CUDA1')),
+        draft_devices = [*text_cuda, 'CUDA' + str(len(order))] if draft_on_vision else text_cuda
+        require(options['--spec-draft-device'] in draft_devices,
             'Draft model must remain on a text GPU')
     overrides = options.get('--override-tensor', [])
     if isinstance(overrides, str):
         overrides = [overrides]
-    require(all(re.fullmatch(r'.+=(CPU|CUDA[01])', item) for item in overrides),
+    require(all(re.fullmatch(r'.+=(CPU|' + '|'.join(text_cuda) + ')', item) for item in overrides),
         'Tensor overrides must target CPU or a text GPU, never the vision GPU')
     require(options.get('--no-mmproj-offload') is True and options.get('--mmproj-device') == 'none',
         'Profiles must retain their CPU vision defaults; configure GPU vision in host.json')
-    return [*order, vision]
+    return [*order, vision] if vision else None
 
 
 def exclusive_devices(host, options, text):
@@ -1809,6 +1828,7 @@ def profile_summary(config_dir, name, shared, host=None, aliases=None):
         'model': model_id(definition), 'context_tokens': tokens, 'engine': definition['engine'],
         'engine_tag': engine['tag'], 'backend_revision': engine['revision'],
         'gpu_group': definition['gpu_group'], 'gpu_names': gpu_names(host, definition),
+        **({'text_gpu_uuids': definition['text_gpu_uuids']} if 'text_gpu_uuids' in definition else {}),
         # The service IDs of the model this configuration is named after. `service_ids` above is the
         # whole configuration; this is the one half of it, and both are published because "what would
         # answer" is a different question from "what is loaded" and neither answers the other.
@@ -1875,7 +1895,7 @@ def models_of(config_dir, definition, host=None):
     alone = [model['id'] for model in found if is_exclusive(model)]
     if len(found) > 1 and alone:
         require(False, definition['id'] + ': ' + alone[0]
-            + ' owns every text GPU of this host, so no other model can be loaded beside it')
+            + ' is exclusive, so no other model can be loaded beside it')
     return found
 
 
@@ -1896,6 +1916,7 @@ def model_summary(config_dir, definition, shared, host=None, aliases=None):
         'context_tokens': definition['context_tokens'],
         'service_ids': sorted(definition['catalog'].get('aliases', [])),
         'gpu_group': definition['gpu_group'], 'gpu_names': gpu_names(host, definition),
+        **({'text_gpu_uuids': definition['text_gpu_uuids']} if 'text_gpu_uuids' in definition else {}),
         'exclusive': is_exclusive(definition),
         'vision_gpu': bool(host and host.get('vision_gpu_id') and (
             options.get('--mmproj') or 'image' in definition['catalog'].get('input_modalities', [])))}
@@ -2022,11 +2043,13 @@ def render(config_dir, host, profile, aliases=None):
         options.update({'--ctx-size': str(ctx * slots), '--kv-unified-per-slot': str(ctx), '--parallel': str(slots)})
         order = list(definition['argument_order'])
         exclusive = is_exclusive(definition)
+        text_devices = text_gpus(host, definition)
         if exclusive:
-            cuda_order, vision_device = exclusive_devices(host, options, text_gpus(host, definition))
+            cuda_order, vision_device = exclusive_devices(host, options, text_devices)
         else:
-            cuda_order, vision_device = vision_devices(host, definition['gpu_group'], options,
-                definition.get('draft_on_vision_gpu') is True), 'CUDA2'
+            cuda_order = vision_devices(host, definition['gpu_group'], options,
+                definition.get('draft_on_vision_gpu') is True, definition.get('text_gpu_uuids'))
+            vision_device = 'CUDA' + str(len(text_devices))
         draft_dropped = definition.get('draft_on_vision_gpu') is True and not cuda_order
         if draft_dropped:
             # Without a vision GPU there is no room for this profile's draft: it runs without
@@ -2058,7 +2081,6 @@ def render(config_dir, host, profile, aliases=None):
             argv.append(key)
             if value is not True:
                 argv.append(value)
-        text_devices = text_gpus(host, definition)
         gpu_ids.extend(text_devices)
         devices = [*text_devices, host['vision_gpu_id']] if cuda_order else list(text_devices)
         mounts, targets = [], {}
@@ -2081,9 +2103,9 @@ def render(config_dir, host, profile, aliases=None):
             ports=[f"{backend_bind_address(host)}:{definition['host_port']}:8080"],
             deploy={'resources': {'reservations': {'devices': [{
                 'driver': 'nvidia', 'device_ids': devices, 'capabilities': ['gpu']}]}}})
-        if cuda_order:
+        if cuda_order or 'text_gpu_uuids' in definition:
             cfg['environment'] = {**cfg.get('environment', {}),
-                'CUDA_VISIBLE_DEVICES': ','.join(cuda_order)}
+                'CUDA_VISIBLE_DEVICES': ','.join(cuda_order or text_devices)}
         require(options['--model'] in targets and options['--mmproj'] in targets,
             'Model and projector arguments must reference declared artifact mounts')
         split_model = re.fullmatch(r'(.+)-(\d{5})-of-(\d{5})\.gguf', options['--model'])
@@ -2136,17 +2158,13 @@ def render(config_dir, host, profile, aliases=None):
             'model_alias': entry['model'], 'context_tokens': ctx, 'parallel_slots': slots,
             'display_name': entry['display_name'], 'recommended_argv': argv,
             'gpu_device_ids': devices, 'mounts': mounts})
-    # What "every text GPU this host declares, once each" used to be written as: four, in a house
-    # with four. The number was the machine, and the machine is now a setting -- a host with one
-    # pair renders the configurations of one pair, and a configuration that left a declared card
-    # unplugged would be a card nothing can be placed on.
     declared = {gpu for group in text_groups(host) for gpu in gpu_pair(host, group)}
     require(len(gpu_ids) == len(set(gpu_ids)),
         'Backends require one reservation per text GPU; ' + ', '.join(gpu_ids) + ' reserves a card twice')
-    require(set(gpu_ids) == declared, 'The selected configuration reserves ' + str(len(set(gpu_ids)))
-        + ' text GPUs and this host declares ' + str(len(declared)) +
-        '. A configuration reserves every text GPU this host states, across one model or several; a card '
-        'that belongs to neither is a card the operator believes is serving and nothing can be placed on')
+    if not any('text_gpu_uuids' in model for model in loaded):
+        require(set(gpu_ids) == declared, 'The selected configuration reserves ' + str(len(set(gpu_ids)))
+            + ' text GPUs and this host declares ' + str(len(declared))
+            + '. To leave cards free, specify text_gpu_uuids on the model.')
     catalog = {**copy.deepcopy(models[0]), 'schema_version': 3,
         'default_model': models[0]['model'], 'models': models,
         'configuration': {'id': profile, 'exclusive': exclusive_profile},

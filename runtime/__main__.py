@@ -50,7 +50,7 @@ def listed(config_dir, host=None, aliases=None):
         rows.append(describe(entry))
         for model in entry['models']:
             rows.append('    %s · %s · %s' % (model['display_name'],
-                'every text GPU of this host' if model['exclusive']
+                'every text GPU of this host' if model['exclusive'] and 'text_gpu_uuids' not in model
                 else ' + '.join(model['gpu_names']) or 'cards unknown',
                 ', '.join(model['service_ids']) or 'no service ID'))
     return '\n'.join(rows)
