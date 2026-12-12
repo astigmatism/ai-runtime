@@ -1651,8 +1651,32 @@ class EnvironmentEngineTests(unittest.TestCase):
         # image it was made from until a switch moves it. BuildKit attaches a per-build attestation,
         # so this id is this box's build of that entry point and not a reproducible digest: the entry
         # point's own sha256, verified inside the image, is what identifies the content.
+        #
+        # And again on 2026-12-12, rebuilt on Daisy for the restored Flash-Next configuration, and
+        # the first re-pin of this line made on a machine that never held the image before it: the
+        # pinned id named Rosalina's build of the tag
+        # (sha256:79fc1949f635359f4428b174b4fbc4ed5f5ea0077591a1e7067a8dc1cdcefc62), which was never
+        # exported -- the private recovery kits since 2026-10-15 carry qwen38-dual-836d571 and two
+        # Strata tags and not this one (docs/rebuild.md) -- so the restored configuration,
+        # Rosalina's flash-next-strata-solo-thinking-recovery-cache brought back as a Daisy
+        # resident, had no image to boot with pull_policy never. The tag was rebuilt on Daisy from
+        # the pinned source revision (296b59d2f73c, v0.1.44.1, their own Dockerfile unmodified,
+        # CUDA_ARCHITECTURES=86,89 BUILD_VISION=1 on nvidia/cuda:13.0.0-devel-ubuntu24.04 pulled by
+        # the digest this entry already records), with this repository's runtime/overlay/ as the
+        # house layer and the identity labels the runtime reads back carried; the entry point inside
+        # the image is this repository's, sha256
+        # 86484b4a07ed39ca2e6df460eaa601d65218193b82c452f8342275cc8d60b6e2, and it is twelve facts
+        # now: fact 12 rides in the image and nowhere else here, because this entry states no
+        # --reasoning-close-retry mapping and carries no receipt, and no configuration of it states
+        # one. The image's BUILD.json reports vision gpu. There is no previous copy of the tag on
+        # the machine that holds this pin, so there is no pre-* tag to keep: the image this line
+        # pointed at before stays where it was built, on Rosalina, and a rollback of this line
+        # re-pins to it rather than retagging anything. Build log ~/tmp/strata-build/build-*.log on
+        # Daisy. Note what a pin change is here: the five bundles that run this image moved and of
+        # none that does not -- tests/fixtures/active-bundles.json is where that shows up, as a
+        # recreate and not a refusal.
         self.assertEqual(engine['image_id'],
-                         'sha256:79fc1949f635359f4428b174b4fbc4ed5f5ea0077591a1e7067a8dc1cdcefc62')
+                         'sha256:d2efe7f2add63d9fdc75307957bf18822a1be7186f63b6036c3fe29a06df4c8f')
         self.assertEqual(engine['repository'], 'https://github.com/Niko1221/Strata')
         self.assertEqual(engine['cuda_architectures'], ['86', '89'])
         self.assertEqual(engine['interface'], 'environment')

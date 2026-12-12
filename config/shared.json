@@ -132,7 +132,7 @@
       }
     },
     "strata-vision-296b59d2f73c": {
-      "image_id": "sha256:79fc1949f635359f4428b174b4fbc4ed5f5ea0077591a1e7067a8dc1cdcefc62",
+      "image_id": "sha256:d2efe7f2add63d9fdc75307957bf18822a1be7186f63b6036c3fe29a06df4c8f",
       "tag": "local/strata:296b59d2f73c-vision",
       "revision": "296b59d2f73c8f04a805df29c2fa97655adace78",
       "release": "v0.1.44.1",
