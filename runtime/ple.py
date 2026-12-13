@@ -1,4 +1,6 @@
 """Run inside the Strata container before publishing a RAM-only PLE model."""
+import ctypes
+import mmap
 import os
 from pathlib import Path
 import sys
@@ -23,19 +25,46 @@ def locked_table(lines, table):
             start, end = (int(v, 16) for v in fields[0].split('-'))
             if end - start < size:
                 continue
-            resident = 0
             for detail in lines:
-                if detail.startswith('Rss:'):
-                    resident = int(detail.split()[1]) * 1024
                 if detail.startswith('VmFlags:'):
-                    if resident >= size and 'lo' in detail.split()[1:]:
+                    flags = detail.split()[1:]
+                    if 'lo' in flags and 'lf' not in flags:
                         return True
                     break
     return False
 
 
+def resident(file, table):
+    """Check every file page without faulting it in or reading any weights.
+
+    Linux can report fewer present process PTEs than resident file pages. mincore
+    answers the latter question. For non-owners without CAP_FOWNER Linux may mask
+    the result on a read-only mount, so fail closed before calling it.
+    """
+    if table.st_uid != os.geteuid():
+        status = Path('/proc/self/status').read_text().splitlines()
+        caps = next(int(line.split()[1], 16) for line in status if line.startswith('CapEff:'))
+        if not caps & (1 << 3):  # CAP_FOWNER
+            return False
+    size = table.st_size
+    count = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+    vector = ctypes.create_string_buffer(count)
+    # A private mapping supplies a pointer to ctypes without write access to the file.
+    with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY) as view:
+        address = ctypes.addressof(ctypes.c_char.from_buffer(view))
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mincore(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
+            raise OSError(ctypes.get_errno(), 'mincore failed for the PLE table')
+    return all(value & 1 for value in vector.raw)
+
+
 def check(path, proc=Path('/proc')):
-    table = Path(path).stat()
+    with Path(path).open('rb') as file:
+        table = os.fstat(file.fileno())
+        return serving_lock(path, proc, table) and resident(file, table)
+
+
+def serving_lock(path, proc, table):
     for pid in proc.glob('[0-9]*'):
         try:
             args = (pid / 'cmdline').read_bytes().split(b'\0')
@@ -45,7 +74,9 @@ def check(path, proc=Path('/proc')):
                 continue
             with (pid / 'smaps').open(encoding='utf-8', errors='replace') as mappings:
                 if locked_table(mappings, table):
-                    return True
+                    status = (pid / 'status').read_text().splitlines()
+                    return any(line.startswith('VmLck:') and int(line.split()[1]) * 1024 >= table.st_size
+                               for line in status)
         except (FileNotFoundError, ProcessLookupError):
             continue  # An unrelated process may exit while enumerating /proc.
     return False

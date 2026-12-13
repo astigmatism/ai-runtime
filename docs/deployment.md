@@ -1071,8 +1071,10 @@ its source, byte count and SHA-256 identify a different, compatible PLE table.
 The controller sets `STRATA_PLE_AUTO_RAM=1` for that service. Strata decides whether
 it can lock the table. Before publishing the catalog, the controller runs a Python 3
 probe inside the backend. It matches the serving process's `--ple-gguf` and the mounted
-file's device and inode in Linux `smaps`. The file must have a fully resident, locked
-mapping from offset zero. This check assumes a standalone table in one mapping.
+file's device and inode in Linux `smaps`. It requires a locked mapping from offset
+zero covering the entire file, sufficient `VmLck`, and every page resident according
+to `mincore`. A process's RSS alone can undercount resident file pages. This check
+assumes a standalone table in one mapping.
 
 A failed check during a switch triggers the usual restoration of the previous release.
 The check runs at publication, including republication. It does not poll a running

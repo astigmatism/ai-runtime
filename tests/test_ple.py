@@ -2,10 +2,11 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import machine
 from runtime.config import read, render
-from runtime.ple import check
+from runtime.ple import check, resident
 from runtime.system import atomic_json
 
 
@@ -34,7 +35,8 @@ class PleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'unlimited memlock'):
                 render(config, host, name)
 
-    def test_only_a_fully_resident_locked_mapping_of_the_selected_table_passes(self):
+    @patch('runtime.ple.resident', return_value=True)
+    def test_only_a_fully_resident_locked_mapping_of_the_selected_table_passes(self, pages):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             table = root / 'table'
@@ -43,11 +45,12 @@ class PleTests(unittest.TestCase):
             pid.mkdir()
             cmd = b'strata\0--serve\0--ple-gguf\0' + os.fsencode(table) + b'\0'
             (pid / 'cmdline').write_bytes(cmd)
+            (pid / 'status').write_text('VmLck: 8 kB')
             st = table.stat()
             device = f'{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}'
             mapping = (f'1000-3000 r--p 00000000 {device} {st.st_ino} /mounted/table\n'
                        'Rss: 8 kB\nVmFlags: rd mr lo\n')
-            for bad in ('', mapping.replace(' lo', ''), mapping.replace('8 kB', '4 kB'),
+            for bad in ('', mapping.replace(' lo', ''), mapping.replace(' lo', ' lo lf'),
                         mapping.replace('3000', '2000'), mapping.replace('00000000', '00001000'),
                         mapping.replace(f' {st.st_ino} ', ' 0 ')):
                 with self.subTest(mapping=bad):
@@ -55,5 +58,26 @@ class PleTests(unittest.TestCase):
                     self.assertFalse(check(table, root))
             (pid / 'smaps').write_text(mapping)
             self.assertTrue(check(table, root))
+            # RSS can drop after load even when all file pages remain in memory.
+            (pid / 'smaps').write_text(mapping.replace('8 kB', '4 kB'))
+            self.assertTrue(check(table, root))
+            pages.return_value = False
+            self.assertFalse(check(table, root))
+            pages.return_value = True
+            (pid / 'status').write_text('VmLck: 4 kB')
+            self.assertFalse(check(table, root))
+            (pid / 'status').write_text('VmLck: 8 kB')
             (pid / 'cmdline').write_bytes(cmd.replace(b'/table', b'/other'))
             self.assertFalse(check(table, root))
+
+    def test_mincore_requires_every_page_including_the_tail(self):
+        import mmap
+        with tempfile.TemporaryFile() as f, patch('runtime.ple.ctypes.CDLL') as library:
+            f.write(bytes(mmap.PAGESIZE + 1))
+            f.flush()
+            def mincore(address, size, vector):
+                vector.raw = self.bits
+                return 0
+            library.return_value.mincore.side_effect = mincore
+            for self.bits, ok in [(bytes([1, 1]), True), (bytes([1, 0]), False), (bytes([0, 1]), False)]:
+                self.assertEqual(resident(f, os.fstat(f.fileno())), ok)
