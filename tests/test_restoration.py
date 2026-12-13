@@ -217,6 +217,35 @@ class StubbornSystem(fixture.FakeSystem):
         return result
 
 
+class PleRestorationTests(unittest.TestCase):
+    HOST = fixture.ExclusiveProfileTests.HOST
+    setUp = fixture.ExclusiveProfileTests.setUp
+    SOLO = fixture.ExclusiveProfileTests.SOLO
+
+    def test_unlocked_table_after_successful_generation_restores_prior_release(self):
+        target = self.c.desired(self.SOLO)
+        target['manifest']['services'][0]['require_ple_ram'] = True
+        cfg = target['compose']['services'][STRATA_SOLO]
+        cfg['environment']['PLE_GGUF'] = '/weights/table.gguf'
+        original = self.system.docker
+        attempts = []
+
+        def docker(*args, **kwargs):
+            if args[0] == 'exec':
+                attempts.append((args[1], args[-1]))
+                raise RuntimeError('Strata PLE table is unlocked')
+            return original(*args, **kwargs)
+
+        with patch.object(self.c, 'desired', return_value=target), patch.object(self.system, 'docker', docker):
+            with self.assertRaisesRegex(RuntimeError, 'Deployment failed'):
+                self.c.transition(self.SOLO)
+        self.assertEqual(attempts, [(cfg['container_name'], '/weights/table.gguf')])
+        self.assertEqual(self.c.load('transaction.json')['phase'], 'recovered')
+        self.assertEqual(self.c.load('active.json')['bundle']['profile'], 'qwen27b-q8-pair')
+        self.assertFalse(self.system.draining)
+        self.assertTrue(self.c.serving())
+
+
 class RestorationTests(unittest.TestCase):
     """Shares the controller fixture, then bends its fake in the ways the deploy paths bend."""
 

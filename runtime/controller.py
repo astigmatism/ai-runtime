@@ -1201,6 +1201,15 @@ class Controller:
     def publish(self, bundle):
         observed = self.observe(bundle)
         require(all(x['healthy'] for x in observed.values()), 'Refusing to publish an unverified backend catalog')
+        # Strata can serve successfully after a failed mlock. Verify the actual mapping
+        # after startup and acceptance, while the switch can still restore the prior release.
+        for entry in bundle['manifest']['services']:
+            if entry.get('require_ple_ram'):
+                cfg = bundle['compose']['services'][entry['service']]
+                probe = Path(__file__).with_name('ple.py').read_text()
+                result = self.system.docker('exec', cfg['container_name'], 'python3', '-I', '-c',
+                    probe, cfg['environment']['PLE_GGUF'], timeout=30)
+                require(result == 'PLE locked', 'Cannot confirm the Strata PLE memory lock')
         catalog = copy.deepcopy(bundle['catalog'])
         aliases = self.aliases()[0]
         # A published document describes this machine as it stands, so it may not name a service ID this

@@ -1060,6 +1060,24 @@ deployment that preceded it is `ops/reports/20261204-qwen4-35b-a3b/`.
   a controller `apply` before deployment would render 0.2.27, which is why the profile re-pin
   waits for it.
 
+### Require a resident Strata n-gram table
+
+A Linux Strata profile with a standalone table can set `"require_ple_ram": true`.
+Point `--ple-gguf` at a declared read-only artifact and set the container's
+`ulimits.memlock` to `-1`. Keep the original host file intact when changing precision.
+For a two-shard model, the second mount can retain its required split filename while
+its source, byte count and SHA-256 identify a different, compatible PLE table.
+
+The controller sets `STRATA_PLE_AUTO_RAM=1` for that service. Strata decides whether
+it can lock the table. Before publishing the catalog, the controller runs a Python 3
+probe inside the backend. It matches the serving process's `--ple-gguf` and the mounted
+file's device and inode in Linux `smaps`. The file must have a fully resident, locked
+mapping from offset zero. This check assumes a standalone table in one mapping.
+
+A failed check during a switch triggers the usual restoration of the previous release.
+The check runs at publication, including republication. It does not poll a running
+process between publications. Omit the field to retain the existing behavior.
+
 ## Speculative decoding experiments
 
 

@@ -2073,6 +2073,13 @@ def render(config_dir, host, profile, aliases=None):
         ctx = definition['context_tokens']
         require_router_context(ctx)
         slots = parallel_slots(definition)
+        require_ram = definition.get('require_ple_ram', False)
+        require(type(require_ram) is bool, name + ': require_ple_ram must be a boolean')
+        if require_ram:
+            require(engine_interface(engine) == 'environment'
+                and engine['environment'].get('--ple-gguf') == 'PLE_GGUF'
+                and definition['arguments'].get('--ple-gguf') not in (None, '', 'off'),
+                name + ': require_ple_ram needs an explicit --ple-gguf table')
         if engine_interface(engine) == 'environment':
             # A non-llama.cpp backend is rendered from its own profile arguments and the engine's
             # variable map: nothing in the llama.cpp vocabulary, its artifact-only mount list, or its
@@ -2082,6 +2089,13 @@ def render(config_dir, host, profile, aliases=None):
             # in the same shape as the llama.cpp path.
             cfg, entry, mounts, targets, devices, text = environment_service(name, definition, engine, shared,
                 host, root, ctx, slots, is_exclusive(definition), aliases)
+            if require_ram:
+                require(cfg['ulimits'].get('memlock') == -1,
+                    name + ': require_ple_ram needs unlimited memlock')
+                env = cfg['environment']
+                require(env.get('STRATA_PLE_AUTO_RAM', '1') == '1',
+                    name + ': require_ple_ram conflicts with STRATA_PLE_AUTO_RAM')
+                env['STRATA_PLE_AUTO_RAM'] = '1'
             for artifact in definition['artifacts']:
                 source = str(root / Path(artifact['path']))
                 artifacts[source] = {**artifact, 'source': source}
@@ -2094,6 +2108,8 @@ def render(config_dir, host, profile, aliases=None):
                 'parallel_slots': slots, 'display_name': entry['display_name'],
                 'recommended_argv': [], 'recommended_environment': dict(cfg['environment']),
                 'gpu_device_ids': devices, 'mounts': mounts})
+            if require_ram:
+                manifests[-1]['require_ple_ram'] = True
             continue
         options = {**shared['arguments'], **definition['arguments']}
         require(options.get('--parallel') == '1', name + ': unsupported policy change: --parallel')
