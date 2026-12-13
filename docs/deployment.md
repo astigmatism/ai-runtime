@@ -1080,6 +1080,17 @@ A failed check during a switch triggers the usual restoration of the previous re
 The check runs at publication, including republication. It does not poll a running
 process between publications. Omit the field to retain the existing behavior.
 
+For a RAM copy independent of the disk cache, add `"ple_tmpfs": true` alongside
+`require_ple_ram`. Set matching positive `container.mem_limit` and
+`container.memswap_limit` values with enough room for the table and the full model.
+This disables swap for this container only. The Linux cgroup v2 startup check
+refuses to copy unless the swap limit is zero and `/weights` is a tmpfs.
+
+The container copies the read-only source from `/run/ai-runtime-ple.gguf` to the
+original table path under `/weights` before starting Strata. Other artifacts remain
+read-only bind mounts. Budget one read of the table per launch. The RAM copy
+disappears when the container stops. The publication checks still apply.
+
 ## Speculative decoding experiments
 
 

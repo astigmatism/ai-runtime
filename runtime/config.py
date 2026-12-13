@@ -1672,6 +1672,42 @@ def require_container_contract(service, cfg):
     require(not missing, 'Service {} is missing container settings: {}'.format(service, ', '.join(missing)))
 
 
+# Run in the model image before its original entrypoint. The source stays a read-only
+# bind. Only the table goes into tmpfs. Other weight files are nested bind mounts.
+STAGE_PLE = """import os, shutil, sys
+from pathlib import Path
+target = Path(os.environ['PLE_GGUF'])
+if not any(line.split()[1:3] == ['/weights', 'tmpfs'] for line in Path('/proc/mounts').read_text().splitlines()):
+    sys.exit('Missing PLE tmpfs')
+if Path('/sys/fs/cgroup/memory.swap.max').read_text().strip() != '0':
+    sys.exit('PLE staging requires a container with swap disabled')
+with open('/run/ai-runtime-ple.gguf', 'rb') as source, target.open('xb') as dest:
+    shutil.copyfileobj(source, dest, 8 * 1024 * 1024)
+    os.fchmod(dest.fileno(), 0o444)
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+def stage_ple(name, definition, cfg):
+    target = cfg['environment']['PLE_GGUF']
+    require(Path(target).parent == Path('/weights') and Path(target).name not in ('', '..'),
+        name + ': ple_tmpfs requires a table directly under /weights')
+    require(cfg.get('mem_limit') and cfg['mem_limit'] == cfg.get('memswap_limit'),
+        name + ': ple_tmpfs requires matching mem_limit and memswap_limit')
+    require(not any(t.split(':')[0] == '/weights' for t in cfg.get('tmpfs', [])),
+        name + ': duplicate /weights tmpfs')
+    source = '/run/ai-runtime-ple.gguf'
+    require(all(v['target'] not in (source, '/weights') for v in cfg['volumes']),
+        name + ': PLE staging mount conflict')
+    mount = next(v for v in cfg['volumes'] if v['target'] == target)
+    size = next(a['bytes'] for a in definition['artifacts'] if a['target'] == target)
+    mount['target'] = source
+    # Leave space for the empty mount points of the other shards.
+    mib = (size + 2**20 - 1) // 2**20 + 16
+    cfg['tmpfs'] = [*cfg.get('tmpfs', []), f'/weights:rw,nosuid,nodev,noexec,size={mib}m']
+    cfg['entrypoint'] = ['python3', '-I', '-c', STAGE_PLE, *cfg['entrypoint']]
+
+
 def environment_service(name, definition, engine, shared, host, root, ctx, slots, exclusive,
         aliases=None):
     """One service, its catalog entry, and its mounts for an engine configured from the environment.
@@ -2075,6 +2111,9 @@ def render(config_dir, host, profile, aliases=None):
         slots = parallel_slots(definition)
         require_ram = definition.get('require_ple_ram', False)
         require(type(require_ram) is bool, name + ': require_ple_ram must be a boolean')
+        tmpfs = definition.get('ple_tmpfs', False)
+        require(type(tmpfs) is bool and (not tmpfs or require_ram),
+            name + ': ple_tmpfs needs require_ple_ram')
         if require_ram:
             require(engine_interface(engine) == 'environment'
                 and engine['environment'].get('--ple-gguf') == 'PLE_GGUF'
@@ -2096,6 +2135,8 @@ def render(config_dir, host, profile, aliases=None):
                 require(env.get('STRATA_PLE_AUTO_RAM', '1') == '1',
                     name + ': require_ple_ram conflicts with STRATA_PLE_AUTO_RAM')
                 env['STRATA_PLE_AUTO_RAM'] = '1'
+                if tmpfs:
+                    stage_ple(name, definition, cfg)
             for artifact in definition['artifacts']:
                 source = str(root / Path(artifact['path']))
                 artifacts[source] = {**artifact, 'source': source}

@@ -35,6 +35,33 @@ class PleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'unlimited memlock'):
                 render(config, host, name)
 
+    def test_stage_only_the_selected_table_without_changing_the_engine_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, host = machine.tree(Path(tmp))
+            name = 'flash-next-strata-solo-thinking-recovery'
+            path = home / (name + '.json')
+            profile = read(path)
+            table = profile['artifacts'][1]
+            profile['arguments']['--ple-gguf'] = table['target']
+            profile.update(require_ple_ram=True, ple_tmpfs=True)
+            atomic_json(path, profile)
+            with self.assertRaisesRegex(RuntimeError, 'memswap_limit'):
+                render(config, host, name)
+            profile['container'].update(mem_limit='120g', memswap_limit='120g')
+            atomic_json(path, profile)
+            bundle = render(config, host, name)
+            cfg, = bundle['compose']['services'].values()
+            self.assertEqual(cfg['environment']['PLE_GGUF'], table['target'])
+            self.assertTrue(cfg['tmpfs'][-1].startswith('/weights:rw,'))
+            self.assertEqual(cfg['entrypoint'][:3], ['python3', '-I', '-c'])
+            compile(cfg['entrypoint'][3], '<stage>', 'exec')
+            self.assertIn('docker-entrypoint', cfg['entrypoint'][4])
+            for artifact in profile['artifacts']:
+                volume, = [v for v in cfg['volumes'] if v['source'].endswith(artifact['path'])]
+                self.assertTrue(volume['read_only'])
+                self.assertEqual(volume['target'], '/run/ai-runtime-ple.gguf' if artifact == table
+                                 else artifact['target'])
+
     @patch('runtime.ple.resident', return_value=True)
     def test_only_a_fully_resident_locked_mapping_of_the_selected_table_passes(self, pages):
         with tempfile.TemporaryDirectory() as tmp:
