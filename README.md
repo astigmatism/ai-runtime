@@ -1,6 +1,6 @@
 # AI Runtime
 
-Versioned startup, launch configuration, and catalog publication for the model services a machine runs: a **configuration** is one selectable decision — the **models** this machine loads and the cards they load on — and today's configurations name either two models with the four text GPU pairs divided between them, or one model across all four text GPUs. The controller shows GPU assignments, switches the registered configurations, and integrates with Service Portal's **Update and restart** action.
+AI Runtime launches and switches local model services, shows GPU assignments and publishes the active catalog to LLM Router. [Version 2 recipes](docs/recipes.md) let an operator choose prepared models, quantizations, GPU layouts, vision, context, KV, Engram, draft and engine settings in local data. The controller verifies the resolved launch before publication. Existing profiles remain supported.
 
 The repository is **`ai-runtime`**, formerly `local-ai-runtime`. The application name remains **AI Runtime**. See [repository rename and compatibility](docs/renaming.md) for existing installations.
 
@@ -11,7 +11,7 @@ cd ai-runtime
 
 This is the model lifecycle controller. Inference requests go through [LLM Router](https://github.com/astigmatism/llm-router); AI Runtime exposes a status and configuration-switching UI/API, with a container CLI for recovery and administration. One router fronts the household and one runtime owns each machine; a machine sends its catalog to the routers that serve it — a directory when the router is on its own filesystem, an authenticated push when it is not — and [one router, more than one machine](docs/federation.md) is that contract.
 
-## Current configurations
+## Historical configuration examples
 
 Choosing a configuration sets which models run on this machine and on which of its cards; the number of models is whatever the configuration's `"models"` list says. The status page lists every model of every configuration. A machine is offered only the configurations its own record lists and whose `"hosts"` list names it, so the rows below that name Daisy are what Daisy's page shows and the rows that name Rosalina are what Rosalina's shows; a host whose private settings name no machine is still shown every row here. This repository keeps no list of the configurations that exist — the rows below are the two machines' records as they stood on 2026-10-29, and `runtime registry` on a box prints that box's answer, in the order that machine wrote it. [More than one machine](docs/deployment.md#more-than-one-machine) and [a machine's own configurations](docs/deployment.md#a-machines-own-configurations) are the rules around that. A model is identified by the id a client routes on (`qwen3.8-27b-q8_0-tensor-next`), which is also the key its Compose service and its catalog entry are filed under; the service IDs in the rows below (`daytime`, `nighttime`, `daisy`) belong to the LLM Router contract and are stated per model in its profile.
 

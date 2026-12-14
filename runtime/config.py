@@ -238,6 +238,10 @@ def profile_body(config_dir, host, name):
     require(path.is_file(), name + ': no configuration body at ' + str(path) + ', and this machine keeps '
         'the configurations it offers in its own directory')
     definition = read(path)
+    if 'schema_version' in definition:
+        from .recipe import compile_recipe
+        definition = compile_recipe(definition, read(path.parent / 'library' / 'index.json'),
+                                    host, read(Path(config_dir) / 'shared.json'))
     require(definition.get('id') == name, name + ': profile file id differs from its filename')
     return definition
 
@@ -753,6 +757,8 @@ def service_engine(bundle, service):
 
 def is_exclusive(definition):
     """Whether the model must run alone in its configuration."""
+    if '_plan' in definition:
+        return definition['exclusive']
     exclusive = definition.get('exclusive', False)
     require(exclusive is True or exclusive is False, definition['id'] + ': exclusive must be true or false')
     if exclusive:
@@ -812,6 +818,8 @@ def gpu_pair(host, group):
 
 def text_gpus(host, definition):
     """Reserve the model's group, or the ordered subset specified in its profile."""
+    if '_plan' in definition:
+        return definition['_plan']['text']
     groups = text_groups(host) if is_exclusive(definition) else (definition['gpu_group'],)
     available = [gpu for group in groups for gpu in gpu_pair(host, group)]
     if 'text_gpu_uuids' not in definition:
@@ -827,6 +835,8 @@ def text_gpus(host, definition):
 
 def gpu_names(host, definition):
     """Card names in the same order as text_gpus(); empty when the host does not name them."""
+    if '_plan' in definition:
+        return definition['_plan']['names']
     names = (host or {}).get('gpu_names') or {}
     if not names:
         return []
@@ -1618,6 +1628,8 @@ def engine_of(shared, name, definition):
     file, so every surface that reads one says which body and which name. A KeyError out of a renderer
     is what a hand-edited file gets otherwise, and it names neither.
     """
+    if '_plan' in definition:
+        return definition['_engine']
     require(definition['engine'] in shared['engines'], name + ': unknown engine ' + str(definition['engine']))
     return shared['engines'][definition['engine']]
 
@@ -1755,12 +1767,16 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
     require(model_target in [a['target'] for a in definition['artifacts']],
         name + ': the model argument must reference a declared artifact mount')
     split_model = re.fullmatch(r'(.+)-(\d{5})-of-(\d{5})\.gguf', model_target.rsplit('/', 1)[-1])
-    require(split_model is not None, name + ': an environment-configured model must be a GGUF shard set')
-    prefix, first, total = split_model.groups()
-    require(int(first) == 1 and 0 < int(total) <= 99999, 'Split model must start at shard one')
-    require(all(f'{prefix}-{i:05d}-of-{total}.gguf' in
-        [a['target'].rsplit('/', 1)[-1] for a in definition['artifacts']] for i in range(1, int(total) + 1)),
-        'Split model is missing a declared shard mount')
+    if '_plan' in definition and not split_model:
+        require(model_target.endswith('.gguf') and '-of-' not in Path(model_target).name,
+                'Prepared model must be a GGUF file or a full GGUF shard set')
+    else:
+        require(split_model is not None, name + ': an environment-configured model must be a GGUF shard set')
+        prefix, first, total = split_model.groups()
+        require(int(first) == 1 and 0 < int(total) <= 99999, 'Split model must start at shard one')
+        require(all(f'{prefix}-{i:05d}-of-{total}.gguf' in
+            [a['target'].rsplit('/', 1)[-1] for a in definition['artifacts']] for i in range(1, int(total) + 1)),
+            'Split model is missing a declared shard mount')
     # Where the engine looks for GGUF files it already has: the folder holding the shards. It is
     # derived from the model path instead of being written twice, so the mount and the engine can
     # not disagree about which revision is being served.
@@ -1808,7 +1824,13 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
         if address not in allowed:
             allowed.append(address)
         environment['STRATA_ALLOWED_HOSTS'] = ','.join(allowed)
-    reserved, vision_index = engine_vision_gpu(name, host, engine, options, environment, text_devices)
+    plan = definition.get('_plan')
+    if plan:
+        reserved, vision_index = plan['reserved'], plan['vision_index']
+        if vision_index is not None:
+            environment['VISION_DEVICE'] = str(vision_index)
+    else:
+        reserved, vision_index = engine_vision_gpu(name, host, engine, options, environment, text_devices)
     # The engine numbers the cards it is given, so two statements in a profile are statements about
     # how many cards this machine has: which ones the language model runs on (`--gpus`) and which ones
     # the container can see. Both are checked against what the host can actually place, because a
@@ -1818,7 +1840,9 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
     # with the shared card reserved the text cards' ordinals are wherever their buses fall beside it
     # and not automatically 0..len-1; a host that states no bus order keeps the derivation, where the
     # shared card is appended last and the text cards are 0..len-1.
-    if vision_index is not None:
+    if plan:
+        text_indices = [str(i) for i in plan['indices']]
+    elif vision_index is not None:
         ordered = reserved_cuda_order(host, text_devices, host['vision_gpu_id'])
         text_cards = set(text_devices)
         text_indices = [str(index) for index, gpu in enumerate(ordered) if gpu in text_cards]
@@ -1834,7 +1858,7 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
         require([item.strip() for item in str(visible).split(',')] == text_indices, name +
             ': the container-visible GPU list must state the text cards as ' + ','.join(text_indices) +
             '; the shared vision GPU is placed by the renderer, being a fact of the host')
-    if vision_index is not None:
+    if vision_index is not None or plan:
         # Indices rather than UUIDs, because that is what this engine is addressed in: the encoder is
         # placed by the same numbering, so the profile's `--gpus` keeps naming the text cards wherever
         # the host's bus order puts them.
@@ -1875,14 +1899,14 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
     # with no vision GPU serves text, exactly as a projector stays on the CPU there.
     if vision_index is not None:
         entry.update(gpu_uuids=reserved, text_gpu_uuids=text_devices,
-            vision_gpu_uuid=host['vision_gpu_id'], vision_device=f'CUDA{vision_index}',
-            vision_gpu_shared=not exclusive,
+            vision_gpu_uuid=plan['vision'] if plan else host['vision_gpu_id'], vision_device=f'CUDA{vision_index}',
+            vision_gpu_shared=plan['shared'] if plan else not exclusive,
             # What this container was actually told, in the notation it was told it in. This engine is
             # addressed by index, so its visible list is indices and the encoder's number is a position
             # in it; the argument-vector path exports UUIDs and publishes those. Publishing UUIDs here
             # would state an order the container does not use.
             cuda_visible_devices=environment['CUDA_VISIBLE_DEVICES'],
-            vision_gpu_name=host.get('vision_gpu_name'), mmproj_offload='gpu',
+            vision_gpu_name=plan['vision_name'] if plan else host.get('vision_gpu_name'), mmproj_offload='gpu',
             input_modalities=['text', 'image'])
         entry['capability_profile']['vision'] = True
     else:
@@ -1923,6 +1947,11 @@ def profile_summary(config_dir, name, shared, host=None, aliases=None):
         'engine_tag': engine['tag'], 'backend_revision': engine['revision'],
         'gpu_group': definition['gpu_group'], 'gpu_names': gpu_names(host, definition),
         **({'text_gpu_uuids': definition['text_gpu_uuids']} if 'text_gpu_uuids' in definition else {}),
+        **({'vision_gpu_uuid': definition['_plan']['vision'],
+            'vision_gpu_shared': definition['_plan']['shared'],
+            'recipe': {'quantization': options['--quant'], 'kv': options['--kv'],
+                       'split': options['--layer-split'], 'draft': definition['_plan']['draft'],
+                       'engram': definition['_plan']['engram']}} if '_plan' in definition else {}),
         # The service IDs of the model this configuration is named after. `service_ids` above is the
         # whole configuration; this is the one half of it, and both are published because "what would
         # answer" is a different question from "what is loaded" and neither answers the other.
@@ -1932,7 +1961,7 @@ def profile_summary(config_dir, name, shared, host=None, aliases=None):
         # on purpose, the way `render` reads it: a llama.cpp profile says so by shipping a projector,
         # an environment-configured engine by claiming images as an input modality. And a host with no
         # vision card has none, however the profile feels about it.
-        'vision_gpu': bool(host and host.get('vision_gpu_id') and (
+        'vision_gpu': bool(definition['_plan']['vision']) if '_plan' in definition else bool(host and host.get('vision_gpu_id') and (
             options.get('--mmproj') or 'image' in definition['catalog'].get('input_modalities', []))),
         'exclusive': is_exclusive(definition), 'parallel_slots': definition.get('parallel_slots', 1),
         **({'variant_label': definition['variant_label']} if definition.get('variant_label') else {})}
@@ -1967,6 +1996,8 @@ def models_of(config_dir, definition, host=None):
     bodies it reads are the machine's own, which is why the home is derived from the host that owns them.
     """
     config_dir = Path(config_dir)
+    if '_services' in definition:
+        return definition['_services']
     names = definition.get('models')
     if names is None:
         require(definition['id'] not in machine_registry(config_dir, host)['selectable'], definition['id']
@@ -2011,8 +2042,13 @@ def model_summary(config_dir, definition, shared, host=None, aliases=None):
         'service_ids': sorted(definition['catalog'].get('aliases', [])),
         'gpu_group': definition['gpu_group'], 'gpu_names': gpu_names(host, definition),
         **({'text_gpu_uuids': definition['text_gpu_uuids']} if 'text_gpu_uuids' in definition else {}),
+        **({'vision_gpu_uuid': definition['_plan']['vision'],
+            'vision_gpu_shared': definition['_plan']['shared'],
+            'recipe': {'quantization': options['--quant'], 'kv': options['--kv'],
+                       'split': options['--layer-split'], 'draft': definition['_plan']['draft'],
+                       'engram': definition['_plan']['engram']}} if '_plan' in definition else {}),
         'exclusive': is_exclusive(definition),
-        'vision_gpu': bool(host and host.get('vision_gpu_id') and (
+        'vision_gpu': bool(definition['_plan']['vision']) if '_plan' in definition else bool(host and host.get('vision_gpu_id') and (
             options.get('--mmproj') or 'image' in definition['catalog'].get('input_modalities', [])))}
 
 
@@ -2105,7 +2141,12 @@ def render(config_dir, host, profile, aliases=None):
         name = definition['id']
         service = service_key(definition)
         engine = engine_of(shared, name, definition)
-        require_engine_architecture(name, host, engine)
+        if '_plan' not in definition:
+            require_engine_architecture(name, host, engine)
+        else:
+            # Every v2 service already names a verified prepared pack, with no mutable setup pass.
+            engine = dict(engine)
+            engine.pop('provisioning', None)
         ctx = definition['context_tokens']
         require_router_context(ctx)
         slots = parallel_slots(definition)
@@ -2128,6 +2169,10 @@ def render(config_dir, host, profile, aliases=None):
             # in the same shape as the llama.cpp path.
             cfg, entry, mounts, targets, devices, text = environment_service(name, definition, engine, shared,
                 host, root, ctx, slots, is_exclusive(definition), aliases)
+            plan = definition.get('_plan')
+            if plan:
+                from .recipe import attach
+                attach(definition, cfg)
             if require_ram:
                 require(cfg['ulimits'].get('memlock') == -1,
                     name + ': require_ple_ram needs unlimited memlock')
@@ -2137,8 +2182,10 @@ def render(config_dir, host, profile, aliases=None):
                 env['STRATA_PLE_AUTO_RAM'] = '1'
                 if tmpfs:
                     stage_ple(name, definition, cfg)
-            for artifact in definition['artifacts']:
+            for artifact in [*definition['artifacts'], *(plan['prepared'] if plan else [])]:
                 source = str(root / Path(artifact['path']))
+                require(source not in artifacts or artifacts[source]['sha256'] == artifact['sha256'],
+                        'Conflicting artifact digests for ' + source)
                 artifacts[source] = {**artifact, 'source': source}
             gpu_ids.extend(text)
             require_container_contract(service, cfg)
@@ -2149,6 +2196,8 @@ def render(config_dir, host, profile, aliases=None):
                 'parallel_slots': slots, 'display_name': entry['display_name'],
                 'recommended_argv': [], 'recommended_environment': dict(cfg['environment']),
                 'gpu_device_ids': devices, 'mounts': mounts})
+            if plan:
+                manifests[-1]['recipe'] = {k:v for k,v in plan.items() if k != 'prepared'}
             if require_ram:
                 manifests[-1]['require_ple_ram'] = True
             continue
@@ -2273,7 +2322,8 @@ def render(config_dir, host, profile, aliases=None):
             'model_alias': entry['model'], 'context_tokens': ctx, 'parallel_slots': slots,
             'display_name': entry['display_name'], 'recommended_argv': argv,
             'gpu_device_ids': devices, 'mounts': mounts})
-    declared = {gpu for group in text_groups(host) for gpu in gpu_pair(host, group)}
+    declared = set() if '_services' in selected else {
+        gpu for group in text_groups(host) for gpu in gpu_pair(host, group)}
     require(len(gpu_ids) == len(set(gpu_ids)),
         'Backends require one reservation per text GPU; ' + ', '.join(gpu_ids) + ' reserves a card twice')
     if not any('text_gpu_uuids' in model for model in loaded):

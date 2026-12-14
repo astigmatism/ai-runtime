@@ -76,7 +76,7 @@ const placementNow = () => {
     const owner = {model: ofModel(status?.profile, service), index: indexFor(status?.profile, service.model), service};
     for (const id of service.gpu_ids || []) owners[id] = owner;
     if (service.vision_gpu_id) {
-      owners[service.vision_gpu_id] = {...owner, vision: true, shared: service.vision_gpu_shared === true};
+      owners[service.vision_gpu_id] = {...owner, vision: true, both: service.gpu_ids?.includes(service.vision_gpu_id), shared: service.vision_gpu_shared === true};
     }
   }
   return owners;
@@ -84,16 +84,18 @@ const placementNow = () => {
 function placementOf(config) {
   const owners = {};
   modelsOf(config).forEach((model, index) => {
-    for (const card of inventory().text) {
+    for (const card of cards()) {
       const assigned = Array.isArray(model.text_gpu_uuids)
-        ? model.text_gpu_uuids.includes(card.uuid) : model.exclusive || card.group === model.gpu_group;
+        ? model.text_gpu_uuids.includes(card.uuid) : card !== inventory().vision && (model.exclusive || card.group === model.gpu_group);
       if (assigned) {
         owners[card.uuid] = {model, index};
       }
     }
     // The vision card belongs only to a model that would put something on it, and only on a host that
     // has one: what a profile declares is what it is for, what the host has is what it gets.
-    if (model.vision_gpu && inventory().vision) owners[inventory().vision.uuid] = {model, index, vision: true};
+    const v = 'vision_gpu_uuid' in model ? model.vision_gpu_uuid : model.vision_gpu && inventory().vision?.uuid;
+    if (v) owners[v] = {model, index, vision: true, both: model.text_gpu_uuids?.includes(v),
+      shared: model.vision_gpu_shared};
   });
   return owners;
 }
@@ -102,7 +104,7 @@ function placementOf(config) {
 const answeredBy = (target, id) => modelsOf(target).find(m => (m.service_ids || []).includes(id));
 const kindOf = owner => !owner ? 'free' : owner.vision ? 'vision' : `m${owner.index % 4}`;
 const sameOwner = (a, b) => {
-  const key = o => !o ? '' : `${o.vision ? 'vision' : 'model'}:${o.model?.model || ''}`;
+  const key = o => !o ? '' : `${o.both ? 'both' : o.vision ? 'vision' : 'model'}:${o.model?.model || ''}`;
   return key(a) === key(b);
 };
 function cardNode(card, owner, preview = false) {
@@ -120,7 +122,7 @@ function cardNode(card, owner, preview = false) {
   // Whether the vision card is shared with a model that also decodes text is a fact about a running
   // service, and a preview has none, so a preview tile says only what a configuration puts there.
   const detail = owner?.vision
-    ? 'image encoder' + (owner.shared === undefined ? '' : owner.shared ? ' · shared' : ' · exclusive')
+    ? (owner.both ? 'text + image encoder' : 'image encoder') + (owner.shared === undefined ? '' : owner.shared ? ' · shared' : ' · exclusive')
     : owner ? (owner.model.exclusive && !owner.model.text_gpu_uuids ? 'every text card' : 'text cards') : 'free';
   add(tile, node('p', detail, 'own'));
   /* A preview has no power state to show: a rung is what the driver is doing to this card right now,
@@ -295,6 +297,12 @@ function rowOf(config) {
   // Rename. A configuration that loads two models can be given two names, and neither of them is a
   // spare for the other.
   const rows = modelsOf(config).map(model => [handleOf(model), `${nameOf(model)} · ${gpuList(model)}`, model]);
+  for (const model of modelsOf(config)) {
+    const r = model.recipe;
+    if (r) rows.push(['Recipe', [r.quantization, 'KV ' + r.kv,
+      r.split === 'auto' ? 'auto split' : 'split ' + r.split,
+      r.engram && 'Engram ' + r.engram, r.draft && 'MTP ' + r.draft].filter(Boolean).join(' · ')]);
+  }
   if (config.variant_label) rows.push(['Variant', config.variant_label, null]);
   // A refusal is on the row a person is deciding not to click. What a switch would do — build a
   // workspace, reload a model — is a property of the selection, and the preview below the map
@@ -590,7 +598,7 @@ function renderDetails() {
       ['Container', service.container_name],
       ['Running since', service.started_at ? new Date(service.started_at).toLocaleString() : 'Unavailable'],
       ['Text GPUs', service.gpu_names?.join(' + ') || 'Names unavailable'],
-      ['Vision', service.vision_gpu_id ? `${service.vision_gpu_name || 'Vision GPU'} · ${service.vision_device} · ${service.exclusive ? 'exclusive' : 'shared'}` : 'CPU'],
+      ['Vision', service.vision_gpu_id ? `${service.vision_gpu_name || 'Vision GPU'} · ${service.vision_device} · ${service.vision_gpu_shared ? 'shared' : 'exclusive'}` : 'CPU'],
       ['Differences from this configuration', service.differences?.join(', ') || 'None']]) {
       add(facts, node('dt', label), node('dd', value || 'Unavailable'));
     }

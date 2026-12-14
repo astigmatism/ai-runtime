@@ -222,6 +222,28 @@ class PleRestorationTests(unittest.TestCase):
     setUp = fixture.ExclusiveProfileTests.setUp
     SOLO = fixture.ExclusiveProfileTests.SOLO
 
+    def test_recipe_child_disagrees_after_generation_restores_prior_release(self):
+        target = self.c.desired(self.SOLO)
+        entry = target['manifest']['services'][0]
+        entry['recipe'] = {'server': {'args': ['--kv', 'int8']}, 'indices': [0],
+                           'stage_order': 'as_given', 'vision': None, 'draft_target': None}
+        original = self.system.docker
+        probes = []
+
+        def docker(*args, **kwargs):
+            if args[0] == 'exec':
+                probes.append(args[1])
+                return json.dumps({'cuda': '0', 'argv': ['--kv', 'fp16']})
+            return original(*args, **kwargs)
+
+        with patch.object(self.c, 'desired', return_value=target), patch.object(self.system, 'docker', docker):
+            with self.assertRaisesRegex(RuntimeError, 'Deployment failed'):
+                self.c.transition(self.SOLO)
+        self.assertEqual(probes, [entry['container_name']])
+        self.assertEqual(self.c.load('transaction.json')['phase'], 'recovered')
+        self.assertEqual(self.c.load('active.json')['bundle']['profile'], 'qwen27b-q8-pair')
+        self.assertFalse(self.system.draining)
+
     def test_unlocked_table_after_successful_generation_restores_prior_release(self):
         target = self.c.desired(self.SOLO)
         target['manifest']['services'][0]['require_ple_ram'] = True

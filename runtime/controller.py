@@ -23,7 +23,7 @@ from . import provision as provision_tool
 from .config import (ALIASES_FILE, ALIASES_VERSION, PAIR_GROUPS,
     available_profiles, catalog_names, clean_alias, configurations_for, default_profile, digest,
     gpu_architectures, host_display_name, host_id, model_id, models_of, nameable_models, profile_body,
-    read, read_aliases, registry_summaries, render, require, resolve_profile, router_target, service_engine)
+    profiles_home, read, read_aliases, registry_summaries, render, require, resolve_profile, router_target, service_engine)
 from .power import Power
 from .system import System, atomic_json, future, lock, now
 
@@ -502,6 +502,15 @@ class Controller:
                         else 'Text GPU ' + str(position + 1)})
                 order += 1
         vision = self.host.get('vision_gpu_id')
+        index = profiles_home(self.config_dir, self.host) / 'library' / 'index.json'
+        if index.is_file():
+            inventory = read(index)['inventory']
+            known = {card['uuid'] for card in text} | {vision}
+            for card in inventory.values():
+                if card['uuid'] not in known:
+                    text.append({'uuid': card['uuid'], 'group': 'inventory', 'order': order,
+                        'position': order, 'name': card['name']})
+                    order += 1
         return {'text': text, 'vision': None if not vision else {'uuid': vision, 'order': order,
             'name': self.host.get('vision_gpu_name') or 'Vision GPU'}}
 
@@ -929,6 +938,8 @@ class Controller:
                 reasons.append('GPU assignment')
             expected_cuda = cfg.get('environment', {}).get('CUDA_VISIBLE_DEVICES')
             live_env = dict(item.split('=', 1) for item in ci['Config'].get('Env', []) if '=' in item)
+            if cfg.get('environment', {}).get('AI_RUNTIME_PLAN') != live_env.get('AI_RUNTIME_PLAN'):
+                reasons.append('recipe launch plan')
             if live_env.get('CUDA_VISIBLE_DEVICES') != expected_cuda:
                 reasons.append('CUDA device order')
             if expected_cuda and (len(requests) != 1 or requests[0].get('Driver') != 'nvidia'
@@ -1085,6 +1096,11 @@ class Controller:
         self.validate(bundle)
         path = self.compose_path(bundle)
         self.system.docker('compose', '-p', bundle['compose']['name'], '-f', str(path), 'config', '--quiet')
+        for entry in bundle['manifest']['services']:
+            cfg = bundle['compose']['services'][entry['service']]
+            if 'recipe' in entry and 'AI_RUNTIME_PLAN' in cfg.get('environment', {}):
+                from .recipe import check_adapter
+                check_adapter(self.system, entry, cfg)
 
     def reconcile(self, bundle, services, sequential=False, recreate=False):
         """Start the named services; across a switch they come up one at a time, in the order the
@@ -1204,6 +1220,12 @@ class Controller:
         # Strata can serve successfully after a failed mlock. Verify the actual mapping
         # after startup and acceptance, while the switch can still restore the prior release.
         for entry in bundle['manifest']['services']:
+            if 'recipe' in entry:
+                from .recipe import PROBE, verify_process
+                actual = json.loads(self.system.docker('exec', entry['container_name'],
+                    'python3', '-I', '-c', PROBE, timeout=30))
+                require('argv' in actual and 'cuda' in actual, 'No running Strata child to verify')
+                verify_process(entry['recipe'], **actual)
             if entry.get('require_ple_ram'):
                 cfg = bundle['compose']['services'][entry['service']]
                 probe = Path(__file__).with_name('ple.py').read_text()
@@ -2083,11 +2105,11 @@ class Controller:
                     'context_tokens': model['context_length'],
                     'gpu_ids': text,
                     'vision_gpu_id': model.get('vision_gpu_uuid'),
-                    'vision_gpu_name': self.host.get('vision_gpu_name') if model.get('vision_gpu_uuid') else None,
+                    'vision_gpu_name': model.get('vision_gpu_name', self.host.get('vision_gpu_name')) if model.get('vision_gpu_uuid') else None,
                     'vision_device': model.get('vision_device', 'CPU'),
                     'vision_gpu_shared': model.get('vision_gpu_shared', False),
                     'exclusive': model.get('exclusive', False),
-                    'gpu_names': [names[gpu] for gpu in text if gpu in names],
+                    'gpu_names': model.get('gpu_names') or [names[gpu] for gpu in text if gpu in names],
                     **live})
             if router_error is not None:
                 raise router_error
