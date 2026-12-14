@@ -470,7 +470,12 @@ def edit(controller, profile, text, record=lambda fields: None, progress=lambda 
     require(refusal is None, refusal)
     directory = stage(controller)
     try:
-        atomic_json(directory / (name + '.json'), json.loads(text))
+        # The runbook's own convention -- `ensure_ascii=False` -- and the reason a save that changes
+        # nothing is byte-identical to what was there. `atomic_json` escapes non-ASCII by default,
+        # which would turn every `·` in a display name or a variant label into an escape sequence on
+        # the first save: the same string once decoded, and a different file on disk.
+        atomic_text(directory / (name + '.json'),
+            json.dumps(json.loads(text), indent=2, ensure_ascii=False) + '\n')
         expected = fingerprint(controller, directory, preview(controller.config_dir, controller.host, directory))
         record({'candidate': str(directory), 'profile': name, 'expected': expected,
             # The way back, recorded before anything is exchanged: if this process stops between the

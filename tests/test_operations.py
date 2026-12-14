@@ -19,7 +19,7 @@ from models import CODING, CODING_Q6K, EVERYDAY, STRATA_SOLO
 from runtime import recipes
 from runtime.config import render
 from runtime.operations import Operations, OperationError, public_operation
-from runtime.system import atomic_json, lock, now
+from runtime.system import atomic_json, atomic_text, lock, now
 
 DAY, NIGHT = 'qwen38-daytime', 'qwen38-nighttime'
 
@@ -673,6 +673,24 @@ class RecipeOperationTests(RecipeFixture, unittest.TestCase):
         self.assertTrue(self.c.serving())
         self.assertFalse(self.system.draining)
         self.assertEqual(self.candidates(), [])
+
+    def test_a_save_that_changes_nothing_leaves_the_body_byte_identical(self):
+        # The editor re-serialises what it is handed, so the question is whether it re-serialises it
+        # the way this machine writes one. A body carrying a non-ASCII character is what tells the
+        # two apart: escaping it leaves the same string once decoded and a different file on disk,
+        # and the next opening of the editor would show escape sequences where the operator wrote a
+        # character. The runbook writes bodies with `ensure_ascii=False`, and so does this.
+        body = json.loads(self.body(ACTIVE))
+        body['variant_label'] = 'Experimental · 3090 and 3060 Ti vision'
+        stored = json.dumps(body, indent=2, ensure_ascii=False) + '\n'
+        atomic_text(self.home / (ACTIVE + '.json'), stored)
+        operation, created = self.ops.start_recipe(self.request(ACTIVE, stored))
+        self.assertTrue(created)
+        self.ops.worker.join(20)
+        self.assertFalse(self.ops.worker.is_alive())
+        self.assertEqual(self.ops.read(operation['id'])['status'], 'succeeded')
+        self.assertEqual(self.body(ACTIVE), stored)
+        self.assertIn('·', self.body(ACTIVE))
 
     def test_a_save_interrupted_between_the_exchange_and_the_transaction_is_put_back(self):
         # The case the transaction's own reversal cannot cover: the process stopped after swapping the
