@@ -488,6 +488,19 @@ class RecipeHttpTests(RecipeFixture, unittest.TestCase):
         self.assertIn("getJSON('/api/recipe'", source)
         self.assertIn("'X-Runtime-CSRF': status.csrf_token", source)
 
+    def test_the_editor_box_fills_the_dialog_it_is_in(self):
+        """A `<textarea>` is an inline-block sized from its `cols` default -- about twenty columns --
+        so a dialog four times that wide draws a text box a third of its own width beside a wall of
+        empty panel. That is what the first person to open the editor saw, and no JavaScript can fix
+        it from the inside: the box has to be told to fill. There is no layout harness here, so the
+        cheapest thing that notices if the declaration is taken out again is the rule itself.
+        """
+        css = urllib.request.urlopen(self.base + '/style.css').read().decode()
+        self.assertIn('#recipe-text {', css)
+        rule = css.split('#recipe-text {', 1)[1].split('}', 1)[0]
+        self.assertIn('display: block', rule, 'the editor box is still an inline-block')
+        self.assertIn('width: 100%', rule, 'the editor box is not told to fill its dialog')
+
 
 class PowerHttpTests(OperationFixture, unittest.TestCase):
     """A card's power state over the wire: the endpoint the panel posts to, and what it may say.
