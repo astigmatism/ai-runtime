@@ -1,5 +1,7 @@
 # AI Runtime recipes
 
+**Agents** — use the [configuration runbook](recipe-runbook.md) to translate a user's request into a selection, then use this reference for field names and constraints. Read the target machine's `.state/AGENTS.md` when present. Its local choices and working settings take precedence over the synthetic values below.
+
 A version 2 recipe describes one selection in the configuration picker. It can start one or more Strata services. The controller resolves cards and files on the server, builds a new server configuration for each start, and verifies what the inference process actually received. Old unversioned profiles still use their original launch path.
 
 ## Make a change on one machine
@@ -28,7 +30,7 @@ docker exec local-ai-runtime python3 -m runtime.recipes install --candidate "$ca
 docker exec local-ai-runtime python3 -m runtime list
 ```
 
-Install rechecks both registries, the deployed revision and the active release under the maintenance locks. It checks all referenced files and engine images, validates Compose and runs the pinned adapter's argument builder in an isolated read-only container. The exchange requires Linux and both directories on the same filesystem. The controller reconciles the current selection. Editing an active launch can drain and reload it. Adding an inactive choice leaves the active launch in place. Select a new recipe in the normal picker or use the controller CLI.
+Install rechecks both registries, the deployed revision and the active release under the maintenance locks. It checks all referenced files and engine images, validates Compose and runs the pinned adapter's argument builder in an isolated read-only container. The exchange requires Linux and both directories on the same filesystem. The controller reconciles the current selection. Editing an active launch can drain and reload it. Adding an inactive choice can change the published list of offline aliases. Review both the active launch and catalog before installation. Select a new recipe in the normal picker or use the controller CLI.
 
 ```sh
 docker exec local-ai-runtime python3 -m runtime apply --profile my-trial
@@ -55,7 +57,7 @@ The names below are examples. Substitute names already defined in the local libr
       "quantization": "UD-Q6_K_XL",
       "placement": {
         "text": ["card-a", "card-c", "card-b"],
-        "vision": "card-a",
+        "vision": "card-d",
         "layer_counts": [14, 13, 13]
       },
       "context": {"tokens": 524288},
@@ -70,18 +72,18 @@ The names below are examples. Substitute names already defined in the local libr
 }
 ```
 
-The text list controls model stage order. Docker receives the unique cards in host bus order. The adapter derives container indices and the two split boundaries 14 and 27. This example uses three cards in total because the image encoder shares the first one. Specifying a fourth card for vision reserves four. Omit vision to run text only. A single service may leave any cards free.
+The text list controls model stage order. Docker receives the unique cards in host bus order. The adapter derives container indices and the two split boundaries 14 and 27. This example uses three text cards and a dedicated fourth GPU for the image encoder. The encoder can share a text card of its own service if the operator requests co-location. Omit vision to run text only. A single service may leave any cards free.
 
 | Setting | Default and constraints |
 | --- | --- |
 | Recipe | Supply `id`, `hosts`, `services` and `schema_version`. Optional `variant_label` describes the configuration in the picker. The first service is the default model. |
 | Service | Supply `id`, `host_port`, `model`, `quantization` and `placement.text`. The engine comes from the selected variant. Optional `aliases` defaults to an empty list. Each simultaneous service needs its own workspace, ID, container, port and text cards. Services may share a dedicated vision GPU. |
 | Placement | Use inventory keys or full UUIDs. `stage_order` defaults to `as_given`. Choose `auto` to allow engine reordering. `layer_counts` defaults to `auto`. Manual positive counts must cover every layer and every selected text card. For an alternate projector use `"vision": {"device":"card-a","projector":"my-projector"}`. |
-| Context | 131072 tokens per slot, one slot, no RoPE scaling. Two slots need a solo service and explicit adapter support. The total must fit the router limit. Linear scaling needs `scale`. YaRN also needs `original_tokens`. |
+| Context | 131072 tokens per slot, one slot, no RoPE scaling. Two slots need a solo service and explicit adapter support. The current router limit is 1,048,576 tokens for the product of slots and tokens per slot. Linear scaling needs `scale`. YaRN also needs `original_tokens`. |
 | KV and working memory | INT8 by default, up to 32768 resident tokens. Zero omits the resident override. Prefill and expert cache default to `auto`, VRAM reserve to 512 MiB. A valid layout can still exceed physical VRAM or host RAM. |
 | Engram | Uses the variant's named table when present. Placement defaults to `auto`. Options are `direct` and `locked_ram`. Staging in tmpfs defaults to false and needs locked RAM with equal memory and swap limits. Table format follows its pinned file. |
-| Draft | Uses the variant's draft when present. Explicit `"runtime": null` disables it. Depth defaults to 3. The Qwen4 adapter fixes the minimum probability at 0.5. |
-| Sampling | `thinking` by default, also `instruct` or `off`. Set `thinking` and `effort` explicitly for engine-specific reasoning. Tool call recovery and reasoning close retry default to false on supporting adapters. |
+| Draft | Uses the variant's draft when present. Explicit `"runtime": null` disables it. Depth is 1 through 16 and defaults to 3. Remove depth and minimum probability when disabling the draft. The Qwen4 adapter fixes the minimum probability at 0.5. |
+| Sampling | `thinking` by default, also `instruct` or `off`. The optional `thinking` string is `on` or `off`. The optional `effort` string is `none`, `low`, `medium`, `high` or `max`. Tool call recovery and reasoning close retry default to false on supporting adapters. |
 | Conversation cache | Off by default. A positive `mib` budget also needs `min_free_mib`. Optional `slots` and `min_tokens` refine the enabled cache. The default minimum is 1024 where available. |
 
 ## Add models and options without a source release
@@ -97,6 +99,24 @@ The text list controls model stage order. Docker receives the unique cards in ho
 Declare additional engine arguments under `extensions[engine_id]`. For example, an engine supporting a new numeric option could declare `"chunk": {"flag":"--chunk","type":"int","min":1,"max":64}`. A service can then specify `"extensions":{"chunk":8}`. The other types are `number`, `switch` and `enum` with a `choices` array. Managed arguments cannot be overridden this way. Do not declare options until the pinned engine supports them.
 
 A compatible locally installed engine can be pinned under a new ID in `engines` with an existing adapter ID in `adapter`, plus `tag`, `image_id`, `revision` and `cuda_architectures`. The same server entrypoint, argument builder and runtime contract must work. A new backend protocol, unsupported model architecture or missing engine capability needs separate integration. The runtime cannot infer model compatibility or exact memory fit from filenames.
+
+## Library field map
+
+Use the deployed [compiler](../runtime/recipe.py) and a compatible local variant as the exact template. Library keys outside the supported schema and unknown recipe fields can prevent the full registry from rendering.
+
+| Object | Fields and checks |
+| --- | --- |
+| Library | `schema_version` 2, `inventory` and `models`. Define `tables`, `drafts`, `projectors`, `engines` and `extensions` as needed. |
+| Model | `variants` maps the exact quant key to a prepared variant. Pin the engine and asset identities together. |
+| Variant identity | `quantization`, `family`, `engine`, `layers`, `source`, `workspace`. The source is a mounted GGUF target, starting at shard one for a split model. Workspace is a path relative to the model root. |
+| Pack | `pack`, `native`, optional `native_dense` and `expert_profile`, `artifacts` and `prepared`. Include `index.txt`, `dense.bin`, all tokenizer files and other required derived files. Runtime startup does not generate a pack. |
+| Adapter | `server` supplies the in-image `exe`, `tokenizer`, model, working directory, libraries and other adapter settings from the template. `vision` supplies the vision executable, projector and model inputs. Keep executable paths under `/opt/strata`. GPU indices, parallelism and the final argument list are generated. |
+| Catalog and container | `catalog` supplies backend kind, revision and capability facts including explicit `capability_profile.nsfw`. Preserve the router output policy. Use an existing compatible `container` template. Separate controller-derived GPU and model settings from container environment. |
+| Optional controls | `flags.kv_formats`, `flags.parallel`, `flags.draft_style` (`native` or `qwen4`), `options` for compatible setup defaults and `static_args` for additional fixed, unmanaged options. No shell snippets. |
+| Standalone table | Variant `engram` selects a compatible library table and `table_target` sets its mount location. The service can override the table ID. Do not mount a second file at the same target. A required table cannot be turned off by setting its name to null. |
+| Draft | Variant `draft` selects the default named runtime. A draft entry contains `family`, `target` and `artifacts`. Include `dense.bin`, `dense.txt`, `experts.bin` and the adapter's fourth input, `experts.txt` for Qwen4 or `draft_vocab.bin` for native. Files can also be pinned in the prepared workspace. |
+
+For each new engine, quant or artifact, test a candidate with the [preflight procedure](recipe-runbook.md#4-preview-and-review). The argument builder can detect dropped settings. Only a live trial can establish that the requested workload actually fits.
 
 ## One-time migration
 

@@ -1,6 +1,16 @@
 # AI Runtime development and production boundary
 
-Read `README.md` and `docs/deployment.md` before changing deployment behavior.
+## When someone asks for a model configuration
+
+Start with [the agent recipe runbook](docs/recipe-runbook.md) and [the v2 field reference](docs/recipes.md). On the deployment host, read `.state/AGENTS.md` if present. It holds local conventions and examples. Resolve the user's model, engine and criteria from the live registry, prepared variants and physical devices. The historical examples below the README introduction are background.
+
+- Preserve working settings outside the requested change, especially the designated vision GPU, client aliases and memory residency. Resolve UUIDs and engine pins on the target.
+- A request to save a choice means register it and verify it appears in the picker. Activate it only when requested. For a live trial leave the requested choice serving unless the user asks for restoration.
+- Use `python3 -m runtime.recipes` in the deployed controller. Stage, preview and install through the locked registry exchange. Keep a verified way back. Supported combinations are machine-local data changes. Do not edit tracked source, generated Compose, the prepared server JSON or release receipts to create a configuration.
+
+## Application releases
+
+Read `README.md` and `docs/deployment.md` before changing deployment behavior. Keep every production checkout on the revision that is actually serving. Use Service Portal for releases on each host.
 
 - Develop and test in `/Users/astigmatism/Projects/ai-runtime` on the Mac.
 - Commit and push reviewed source to this repository's `main`, then deploy using AI Runtime's **Update and restart** action in Service Portal.

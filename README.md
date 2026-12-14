@@ -1,5 +1,7 @@
 # AI Runtime
 
+**Adding a model configuration?** Start with the [agent runbook](docs/recipe-runbook.md). It covers discovery, an executable example, preview, registration, live verification and recovery. See [recipe fields and defaults](docs/recipes.md) for the schema. On the deployment machine, check `.state/AGENTS.md` for its hardware policy and working examples.
+
 AI Runtime launches and switches local model services, shows GPU assignments and publishes the active catalog to LLM Router. [Version 2 recipes](docs/recipes.md) let an operator choose prepared models, quantizations, GPU layouts, vision, context, KV, Engram, draft and engine settings in local data. The controller verifies the resolved launch before publication. Existing profiles remain supported.
 
 The repository is **`ai-runtime`**, formerly `local-ai-runtime`. The application name remains **AI Runtime**. See [repository rename and compatibility](docs/renaming.md) for existing installations.

@@ -1,5 +1,7 @@
 # Optional shared vision GPU
 
+**For version 2**, set `services[].placement.vision` explicitly using the host's inventory. Omission disables vision. Preserve the designated utility GPU unless the operator requests a change. See [the agent runbook](recipe-runbook.md#2-resolve-the-request) for text versus encoder assignments and live checks. The host-level defaults below concern legacy profiles.
+
 Hosts without `vision_gpu_id` keep CPU vision and the original two-device backends. In `.state/host.json`, set `vision_gpu_id` to a full UUID outside both `gpu_ids` pairs, optionally set `vision_gpu_name`, and supply `cuda_order.daytime` and `cuda_order.nighttime` with the two text UUIDs in their existing CUDA order. Runtime appends the shared vision UUID as CUDA2 and exports that three-UUID `CUDA_VISIBLE_DEVICES` list. The four text UUIDs remain exclusive.
 
 Use [the complete host example](../config/host.shared-vision.example.json) as a reference. Replace every synthetic UUID and example path with verified host values; do not overwrite an existing host configuration with the example. Its ordering represents the `daytime` pair's CUDA0 = RTX 4080 SUPER, CUDA1 = RTX 3090; the `nighttime` pair's CUDA0 = RTX 4080, CUDA1 = RTX 3080 Ti; both append RTX 3080 as CUDA2. Hardware identities, paths, and credentials remain private deployment settings. Profile arguments, renderer behavior, and validation belong in version-controlled source.
