@@ -1029,3 +1029,144 @@ class OnePairHostRestorationTests(unittest.TestCase):
         self.assertEqual(self.c.load('active.json')['bundle']['profile'], self.PAIR[0])
         self.assertFalse(self.c.restoration_pending())
         self.assertEqual(set(self.system.containers), {self.name})
+
+
+try:
+    from test_operations import ACTIVE, RecipeFixture
+except ModuleNotFoundError:
+    # Run as `python3 -m unittest tests.test_restoration` from the repository root, the fixtures are
+    # reached through the package instead of the tests directory, which is not on the import path.
+    from tests.test_operations import ACTIVE, RecipeFixture
+
+
+class RecipeRestorationTests(RecipeFixture, unittest.TestCase):
+    """A hand-edited configuration that is serving is a deployment, so it is judged as one.
+
+    Saving the configuration this machine is running on drains the router, recreates the backend and
+    can fail. When it fails, the question is the one this whole file exists for: is the machine left
+    serving with a next attempt scheduled, or drained with nothing serving and nobody to call?
+
+    What is new here is the second thing that has to come back. A switch is undone by putting a
+    recorded release back, and that release is already on disk in the shape it was measured in. A
+    save has to put back the *document* too, because the document is what the next boot renders. A
+    machine that comes back holding a launch nobody ever verified is a machine that will find out
+    the hard way, at the one moment it is already on fire.
+    """
+
+    def reboot(self):
+        """A replacement controller over this state directory, as a boot builds one."""
+        return Controller(self.config, self.state, 'a' * 40,
+            fixture.FakeSystem(self.c.last_known_good()['bundle']))
+
+    def strand_the_backend(self, drained=True):
+        """No backend running, and the router shut: what a failed first boot leaves behind."""
+        for container in self.system.containers.values():
+            container['State']['Running'] = False
+        if drained:
+            self.c.set_drain(True, {'id': 'stranded'})
+        self.assertFalse(self.c.serving())
+
+    def make_restoration_due(self):
+        """Pull the scheduled retry forward without waiting for it or pretending time stopped."""
+        record = dict(self.c.restoration())
+        record['next_attempt_at'] = '2000-01-01T00:00:00+00:00'
+        atomic_json(self.state / 'restoration.json', record)
+
+    def wait_for_worker(self):
+        self.assertIsNotNone(self.ops.worker)
+        self.ops.worker.join(10)
+        self.assertFalse(self.ops.worker.is_alive(), 'the restoration worker did not finish')
+
+    def wider_context(self, body):
+        """The edit the page sends: one setting moved, nothing else touched."""
+        body['context_tokens'] += 8192
+
+    # 1e (i) again, with a hand-edit as the cause. The launch does not come up; the machine puts
+    # itself back without an operator, a CLI or a power button, and holds the body it had.
+    def test_a_save_whose_launch_does_not_come_up_leaves_the_machine_serving(self):
+        before = self.body(ACTIVE)
+        self.system.failed_ups = 1
+        receipt = self.save(ACTIVE, self.wider_context)
+        self.assertEqual(receipt['status'], 'recovered')
+
+        transaction = self.c.load('transaction.json')
+        self.assertEqual(transaction['phase'], 'recovered')
+        self.assertNotIn('recovery needs attention', str(transaction.get('error') or ''),
+            'the restoration was supposed to finish, not stop for an operator')
+        self.assertFalse(self.system.draining, 'the router was left drained with nothing serving')
+        self.assertTrue(self.c.serving(), 'no healthy backend is serving after the failure')
+        self.assertFalse(self.c.restoration_pending(), 'a finished restoration is still an open action')
+        self.assertEqual(self.c.load('active.json')['bundle']['profile'], ACTIVE)
+
+        # The document, back as it was -- the same bytes, not an equivalent rendering of them. A body
+        # on disk is not necessarily written the way this machine writes one, and a save that
+        # reformats the file has changed something nobody asked it to change.
+        self.assertEqual(self.body(ACTIVE), before)
+        self.assertEqual(self.candidates(), [])
+        # And the machine agrees with its own record: what a boot would render out of this home is
+        # what is serving, so the next restart is not a second, different rollback.
+        self.assertEqual(render(self.config, self.host, ACTIVE)['compose'],
+            self.c.load('active.json')['bundle']['compose'])
+        status = self.c.status()
+        self.assertTrue(status['service']['serving'])
+        self.assertFalse(status['service']['pending'])
+
+    # 1c/1e (ii) again. The launch fails *and* the pass meant to bring the old one back fails, which
+    # is the state the October 21 host was left in: drained, silent, waiting. The difference now is
+    # that a retry is on the schedule and the document is back, so the retry is honest.
+    def test_a_save_whose_recovery_also_fails_is_scheduled_and_its_document_is_put_back(self):
+        before = self.body(ACTIVE)
+        self.system.generation_fails = True
+        receipt = self.save(ACTIVE, self.wider_context)
+        self.assertEqual(receipt['status'], 'needs-attention')
+
+        self.assertTrue(self.system.draining, 'the drain was released by a pass that never verified')
+        self.assertFalse(self.c.serving())
+        record = self.c.restoration()
+        self.assertTrue(record, 'a failed recovery is resting instead of scheduling the next attempt')
+        self.assertEqual(record['attempts'], 1)
+        self.assertEqual(record['phases'][-1]['step'], 'scheduled')
+        self.assertFalse(self.c.restoration_due(), 'the retry waits its backoff rather than hammering')
+
+        # The half no switch has to answer for. The launch that failed is out of the machine's home,
+        # so the scheduled retry -- and the boot after it -- renders the release that was measured.
+        self.assertEqual(self.body(ACTIVE), before)
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(render(self.config, self.host, ACTIVE)['compose'],
+            self.reboot().last_known_good()['bundle']['compose'])
+
+        # Nobody has to be there when the timer comes round: the cause clears and the retry finishes.
+        self.system.generation_fails = False
+        self.make_restoration_due()
+        started = self.ops.restore_if_due()
+        self.assertIsNotNone(started)
+        self.wait_for_worker()
+        operation = self.ops.read(started['id'])
+        self.assertEqual(operation['status'], 'recovered')
+        self.assertEqual(public_operation(operation)['message'], SERVED)
+        self.assertTrue(self.c.serving())
+        self.assertFalse(self.system.draining)
+        self.assertFalse(self.c.restoration_pending())
+        self.assertEqual(self.c.load('active.json')['bundle']['profile'], ACTIVE)
+        self.assertEqual(self.body(ACTIVE), before, 'the retry brought the release back, not the edit')
+
+    # The lever, after a save that did not complete. A save exchanges the directory the whole
+    # registry is read from, so the thing worth proving is that "Restore last-known-good now" still
+    # ends the situation afterwards -- that the failed edit left a machine someone can still act on.
+    def test_the_one_action_still_restores_after_a_save_that_did_not_complete(self):
+        before = self.body(ACTIVE)
+        self.system.generation_fails = True
+        receipt = self.save(ACTIVE, self.wider_context)
+        self.assertEqual(receipt['status'], 'needs-attention')
+        self.strand_the_backend()
+
+        self.system.generation_fails = False
+        result = self.c.restore_last_known_good()
+        self.assertTrue(result['restored'])
+        self.assertEqual(result['profile'], ACTIVE)
+        self.assertTrue(self.c.serving())
+        self.assertFalse(self.system.draining)
+        self.assertFalse(self.c.restoration_pending())
+        self.assertEqual(self.body(ACTIVE), before)
+        self.assertEqual(self.c.load('active.json')['bundle']['compose'],
+            render(self.config, self.host, ACTIVE)['compose'])

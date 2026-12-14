@@ -232,7 +232,126 @@ class RecipeTests(unittest.TestCase):
                 recipes.install(c, directory, expected)
             self.assertEqual(swap.call_count, 2)
             c.prepare.assert_called_once_with(bundles['trial'])
-            c._transition_locked.assert_called_once_with('trial')
+            # The transition is bound to an operation receipt and reports its phases, so the CLI's
+            # inert defaults now travel with it. What this test is about is that the configuration
+            # that was active is the one asked for, and that it was asked for exactly once.
+            self.assertEqual(c._transition_locked.call_args.args, ('trial',))
+            self.assertIsNone(c._transition_locked.call_args.kwargs['operation_id'])
+
+    def test_a_configuration_is_read_as_the_text_this_machine_stores(self):
+        # The point of reading a body is to edit it, so what comes back is the stored text and not a
+        # re-rendering: re-serialising would silently normalise a machine's own document and show the
+        # operator something this revision wrote rather than what the machine keeps.
+        c = Mock(config_dir=CONFIG, host=self.host)
+        name, text = recipes.read_body(c, 'trial')
+        self.assertEqual(name, 'trial')
+        self.assertEqual(json.loads(text), self.data)
+        self.assertEqual(text, (self.home / 'trial.json').read_text())
+        # A renamed configuration is still the configuration the page offered a moment ago, so the old
+        # id resolves rather than refusing -- and resolves to the body it names.
+        self.registry['renamed'] = {'old-trial': 'trial'}
+        self.save()
+        self.assertEqual(recipes.read_body(c, 'old-trial'), (name, text))
+
+    def test_a_configuration_this_host_does_not_offer_is_refused_as_such_and_not_as_broken(self):
+        # The surface that reads a body has to tell "there is no such configuration here" apart from
+        # "this machine could not read the one you asked for", because one is the caller's question to
+        # answer and the other is a fault of the machine. Matching on the words of a refusal is how
+        # those two come to be confused, so it is a type and not a sentence.
+        c = Mock(config_dir=CONFIG, host=self.host)
+        with self.assertRaises(recipes.NotOffered) as raised:
+            recipes.read_body(c, 'no-such-configuration')
+        self.assertIn('no-such-configuration', str(raised.exception))
+        # Another machine's configuration is not offered here either, however much it resembles one.
+        self.data['hosts'] = ['somewhere-else']
+        self.save()
+        with self.assertRaises(recipes.NotOffered):
+            recipes.read_body(c, 'trial')
+
+    def test_a_hand_edit_is_refused_for_the_rule_it_broke(self):
+        for text, expected in [
+                ('{oops', 'not JSON'),
+                ('[1, 2]', 'JSON object'),
+                (json.dumps({**self.data, 'id': 'other'}), 'calls itself other'),
+                (json.dumps({k: v for k, v in self.data.items() if k != 'id'}), 'states no id'),
+                (json.dumps({**self.data, 'schema_version': 3}), 'Unknown recipe version'),
+                (json.dumps({**self.data, 'services': []}), 'at least one service')]:
+            with self.subTest(text=text[:40]):
+                self.assertIn(expected, recipes.check_edit('trial', text))
+        # An edit that changes nothing at all is not a refusal, and neither is one that changes a
+        # field only the install can judge: those are the install's to accept or refuse.
+        self.assertIsNone(recipes.check_edit('trial', json.dumps(self.data)))
+        self.assertIsNone(recipes.check_edit('trial', json.dumps({**self.data, 'variant_label': 'x'})))
+
+    def test_a_refusal_of_a_hand_edit_names_no_path_because_it_is_shown_verbatim(self):
+        # The page puts this sentence beside the text that broke it, so it has to be safe to show. A
+        # refusal carrying the state directory tells a browser where this machine keeps its decisions,
+        # which is the one thing the status API is careful never to do.
+        for text in ('{oops', '[1, 2]', 'null', json.dumps({**self.data, 'id': 'other'}),
+                json.dumps({**self.data, 'schema_version': 3})):
+            with self.subTest(text=text[:40]):
+                refusal = recipes.check_edit('trial', text)
+                self.assertNotIn(str(self.state), refusal)
+                self.assertNotIn(str(CONFIG), refusal)
+                self.assertNotIn(str(self.host['model_root']), refusal)
+
+    def controller_for_edit(self, transition=None):
+        c = Mock(state=self.state, host=self.host, config_dir=CONFIG, revision='revision')
+        c.load.return_value = dict(
+            revision='revision', bundle=dict(profile='trial', config_sha256='previous'))
+        if transition is None:
+            c._transition_locked.return_value = {'profile': 'trial'}
+        else:
+            c._transition_locked.side_effect = transition
+        return c
+
+    def test_a_hand_edit_lands_and_leaves_no_candidate_behind(self):
+        c = self.controller_for_edit()
+        before = recipes.read_body(c, 'trial')[1]
+        edited = json.dumps({**self.data, 'variant_label': 'hand edited'}, indent=2)
+        recorded = []
+        self.assertEqual(recipes.edit(c, 'trial', edited, record=recorded.append), {'profile': 'trial'})
+        # The machine now keeps what was saved, and the transaction ran for the configuration that
+        # was active -- which is what makes saving a serving configuration a redeploy.
+        self.assertEqual(json.loads(recipes.read_body(c, 'trial')[1])['variant_label'], 'hand edited')
+        self.assertEqual(c._transition_locked.call_args.args, ('trial',))
+        # The way back was recorded before anything was exchanged, so a crash between the swap and the
+        # end of the transaction still has it.
+        self.assertEqual(recorded[0]['before'], before)
+        self.assertEqual(recorded[0]['profile'], 'trial')
+        # And nothing is left standing: a state directory that accumulates a directory per edit stops
+        # describing itself as honestly as it does.
+        self.assertEqual(sorted(path.name for path in self.state.glob('recipe-candidate-*')), [])
+
+    def test_a_hand_edit_that_fails_puts_the_body_back_and_leaves_nothing_behind(self):
+        # The rollback the page promises: a save that does not come back leaves the machine holding
+        # the body it had, and not a verified launch described by a document nobody checked.
+        c = self.controller_for_edit(RuntimeError('backend rejected'))
+        before = recipes.read_body(c, 'trial')[1]
+        edited = json.dumps({**self.data, 'variant_label': 'hand edited'}, indent=2)
+        recorded = []
+        with self.assertRaisesRegex(RuntimeError, 'backend rejected'):
+            recipes.edit(c, 'trial', edited, record=recorded.append)
+        self.assertEqual(recipes.read_body(c, 'trial')[1], before)
+        self.assertEqual(sorted(path.name for path in self.state.glob('recipe-candidate-*')), [])
+
+    def test_a_hand_edit_refused_before_the_exchange_never_touches_the_machine(self):
+        # A body that parses, calls itself what its file is named, and still does not render is
+        # refused by the preview, which runs before anything is exchanged. Nothing is drained, nothing
+        # is swapped, and no candidate is left behind -- the machine is exactly as it was.
+        c = self.controller_for_edit()
+        before = recipes.read_body(c, 'trial')[1]
+        # The defect is in what the operator submitted, not in what the machine keeps: a port the
+        # renderer cannot use, which `check_edit` has no reason to catch and the install does.
+        broken = json.loads(before)
+        broken['services'][0]['host_port'] = 'not-a-number'
+        recorded = []
+        with self.assertRaises(RuntimeError):
+            recipes.edit(c, 'trial', json.dumps(broken, indent=2), record=recorded.append)
+        self.assertEqual(recipes.read_body(c, 'trial')[1], before)
+        self.assertEqual(sorted(path.name for path in self.state.glob('recipe-candidate-*')), [])
+        # And the transaction never ran, because the exchange never happened.
+        c._transition_locked.assert_not_called()
 
     def test_migrate_and_replay_without_saved_server_settings(self):
         legacy = self.compile()

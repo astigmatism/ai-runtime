@@ -116,6 +116,30 @@
     </div>
   </div>
 
+  <!-- Hand-editing a configuration. Deliberately outside the grid and outside every region `render()`
+       rebuilds: the text an operator is typing has to survive a status poll that lands mid-sentence,
+       and a dialog that is thrown away and rebuilt every five seconds cannot hold a caret. Opened by
+       one configuration's Edit door, and only ever for that one configuration. -->
+  <dialog id="recipe" aria-labelledby="recipe-title" aria-describedby="recipe-note">
+    <form method="dialog" id="recipe-form">
+      <div class="recipe-head">
+        <h2 id="recipe-title">Editing a configuration</h2>
+        <p class="sub" id="recipe-sub"></p>
+      </div>
+      <p class="sub" id="recipe-note"></p>
+      <label class="sr-only" for="recipe-text">The configuration, as this machine stores it</label>
+      <textarea id="recipe-text" class="mono" spellcheck="false" wrap="off"
+        data-focus="recipe:text" autocomplete="off" autocapitalize="off"></textarea>
+      <p class="recipe-facts" id="recipe-facts"></p>
+      <p class="sub" id="recipe-blocked" role="status" aria-live="polite" hidden></p>
+      <p class="error" id="recipe-error" role="alert" hidden></p>
+      <div class="recipe-acts">
+        <button id="recipe-save" type="button">Save</button>
+        <button id="recipe-cancel" type="button" class="ghost">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
   <footer>
     <span>The GPU map shows assignments and model-service health. The one hardware fact a tile carries
       is its power state, read from the driver on a slower cadence than this page polls — the panel says

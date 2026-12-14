@@ -138,11 +138,11 @@ class StatusTests(unittest.TestCase):
 
 
 try:
-    from test_operations import OperationFixture
+    from test_operations import OperationFixture, RecipeFixture
 except ModuleNotFoundError:
     # Run as `python3 -m unittest tests.test_web` from the repository root, the fixtures are reached
     # through the package instead of the tests directory, which is not on the import path.
-    from tests.test_operations import OperationFixture
+    from tests.test_operations import OperationFixture, RecipeFixture
 from runtime.operations import public_operation
 from runtime.web import refresh
 
@@ -311,6 +311,182 @@ class AliasHttpTests(OperationFixture, unittest.TestCase):
         published = json.loads((self.state / 'router' / 'active-model.json').read_text())
         self.assertEqual(published['configuration']['id'], 'qwen27b-q6k-pair')
         self.assertEqual(published['models'][0]['display_name'], 'Spare')
+
+
+class RecipeHttpTests(RecipeFixture, unittest.TestCase):
+    """Hand-editing a configuration over the wire: the two endpoints the editor dialog uses.
+
+    These are about the three things only the wire can show. That reading a configuration is not an
+    operation -- it changes nothing, drains nothing, and has no receipt to survive a reload with --
+    while saving one is, because saving the configuration that is serving runs the transaction a
+    switch runs. And that the guard protecting a switch protects a save: a browser cannot write this
+    machine's documents without the same-origin checks, and a body too large to be an edit is refused
+    rather than read.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), handler(self.c, self.web_state, self.ops))
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True); thread.start()
+        self.addCleanup(self.server.server_close); self.addCleanup(self.server.shutdown)
+        self.base = 'http://127.0.0.1:' + str(self.server.server_address[1])
+        with urllib.request.urlopen(self.base + '/api/status') as response:
+            self.token = json.load(response)['csrf_token']
+
+    def get(self, path, headers=None):
+        request = urllib.request.Request(self.base + path, headers=headers or {})
+        try:
+            with urllib.request.urlopen(request) as response: return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            with error: return error.code, json.load(error)
+
+    def post(self, body, headers=None):
+        actual = {'Content-Type': 'application/json', 'Origin': self.base, 'X-Runtime-CSRF': self.token}
+        if headers: actual.update(headers)
+        request = urllib.request.Request(self.base + '/api/recipe', data=json.dumps(body).encode(),
+            headers=actual, method='POST')
+        try:
+            with urllib.request.urlopen(request) as response: return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            with error: return error.code, json.load(error)
+
+    def test_reading_a_configuration_returns_the_text_this_machine_stores(self):
+        # The point of the read is to edit it, so what comes back is the stored document and not a
+        # re-rendering of it -- and it says whether this is the configuration serving, because the
+        # cost of saving it is a different sentence for each.
+        code, reply = self.get('/api/recipe/qwen27b-q8-pair')
+        self.assertEqual(code, 200)
+        self.assertEqual(reply['profile'], 'qwen27b-q8-pair')
+        self.assertTrue(reply['active'])
+        self.assertEqual(reply['recipe'], self.body('qwen27b-q8-pair'))
+        self.assertEqual(json.loads(reply['recipe']), json.loads(self.body('qwen27b-q8-pair')))
+        code, other = self.get('/api/recipe/qwen27b-q6k-pair')
+        self.assertEqual((code, other['active']), (200, False))
+        # Reading is not an operation: no receipt, and nothing moved.
+        self.assertIsNone(self.ops.latest())
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_configuration_this_host_does_not_offer_is_a_404_and_names_what_it_offers(self):
+        code, reply = self.get('/api/recipe/no-such-configuration')
+        self.assertEqual(code, 404)
+        self.assertIn('no-such-configuration', reply['error'])
+        # A renamed configuration is still the configuration the page offered a moment ago, so the
+        # old id resolves rather than refusing -- and resolves to the body it names.
+        registry = json.loads((self.home / 'registry.json').read_text())
+        registry['renamed'] = {'qwen27b-q8-with-nighttime': 'qwen27b-q8-pair'}
+        atomic_json(self.home / 'registry.json', registry)
+        self.assertEqual(self.get('/api/recipe/qwen27b-q8-with-nighttime'),
+            (200, {'profile': 'qwen27b-q8-pair', 'recipe': self.body('qwen27b-q8-pair'), 'active': True}))
+
+    def test_a_private_failure_to_read_is_not_said_in_the_words_of_a_filesystem(self):
+        # An unreadable home is this machine's fault, and its message carries the state path with it.
+        # The page is told the configuration could not be read, and the detail stays in the journal.
+        (self.home / 'qwen27b-q8-pair.json').chmod(0)
+        self.addCleanup(lambda: (self.home / 'qwen27b-q8-pair.json').chmod(0o644))
+        code, reply = self.get('/api/recipe/qwen27b-q8-pair')
+        self.assertEqual(code, 503)
+        self.assertIn('could not be read', reply['error'])
+        self.assertNotIn(str(self.state), json.dumps(reply))
+
+    def test_saving_returns_an_operation_and_the_page_can_poll_it(self):
+        # A save of the configuration that is serving is a switch in everything but its cause, so it
+        # is admitted the same way: 202, a receipt, and polling that survives a reload.
+        body = json.loads(self.body('qwen27b-q8-pair'))
+        body['context_tokens'] += 8192
+        request = self.request('qwen27b-q8-pair', json.dumps(body, indent=2))
+        code, reply = self.post(request)
+        self.assertEqual(code, 202)
+        self.assertEqual(reply['operation']['kind'], 'recipe')
+        code, receipt = self.get('/api/operations/' + reply['operation_id'])
+        self.assertEqual(code, 200)
+        self.ops.worker.join(20)
+        self.assertEqual(self.get('/api/operations/' + reply['operation_id'])[1]['status'], 'succeeded')
+        self.assertEqual(json.loads(self.body('qwen27b-q8-pair'))['context_tokens'],
+            body['context_tokens'])
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_replay_of_the_same_request_returns_the_receipt_it_earned(self):
+        body = json.loads(self.body('qwen27b-q8-pair'))
+        request = self.request('qwen27b-q8-pair', json.dumps(body, indent=2))
+        first = self.post(request)
+        self.ops.worker.join(20)
+        self.assertEqual(self.post(request)[0], 200)
+        self.assertEqual(self.post(request)[1]['operation_id'], first[1]['operation_id'])
+        # A different body under the same id is a different request that happens to reuse a name.
+        self.assertEqual(self.post({**request, 'recipe': self.body('qwen27b-q6k-pair')})[0], 409)
+
+    def test_the_guard_that_protects_a_switch_protects_a_save(self):
+        request = self.request('qwen27b-q8-pair', self.body('qwen27b-q8-pair'))
+        for headers, expected in [({'Origin': 'http://evil.example'}, 403), ({'X-Runtime-CSRF': ''}, 403),
+                ({'Origin': 'null'}, 403), ({'Sec-Fetch-Site': 'cross-site'}, 403),
+                ({'Content-Type': 'text/plain'}, 415), ({'Host': 'evil.example'}, 403)]:
+            with self.subTest(headers=headers):
+                self.assertEqual(self.post(request, headers)[0], expected)
+        self.assertIsNone(self.ops.latest())
+        self.assertEqual(self.candidates(), [])
+        # And the method restrictions hold: reading is a GET, saving is a POST, and neither is the
+        # other's verb.
+        self.assertEqual(self.post(request, {'Content-Type': 'application/json'}, )[0], 202)
+        self.ops.worker.join(20)
+
+    def test_a_body_too_large_to_be_an_edit_is_refused_rather_than_read(self):
+        # The other routes on this page name a configuration, a card or a name, and four kilobytes is
+        # generous for that. A configuration body is a document, and this is the one route that
+        # carries one -- so it has its own, larger budget, and the refusal says which.
+        request = self.request('qwen27b-q8-pair', self.body('qwen27b-q8-pair'))
+        padded = self.post({**request, 'recipe': self.body('qwen27b-q8-pair') + ' ' * 200000})
+        self.assertEqual(padded[0], 202)
+        self.ops.worker.join(20)
+        oversized = self.post({**request, 'recipe': ' ' * 300000})
+        self.assertEqual(oversized[0], 400)
+        self.assertIn('262144', oversized[1]['error'])
+        # A switch still carries the smaller budget, and says so.
+        switched = urllib.request.Request(self.base + '/api/profile-switch',
+            data=json.dumps({'padding': 'x' * 4097}).encode(),
+            headers={'Content-Type': 'application/json', 'Origin': self.base,
+                'X-Runtime-CSRF': self.token}, method='POST')
+        try:
+            with urllib.request.urlopen(switched) as response: self.assertEqual(response.status, 200)
+        except urllib.error.HTTPError as error:
+            with error:
+                self.assertEqual(error.code, 400)
+                self.assertIn('4096', json.load(error)['error'])
+
+    def test_a_save_of_another_machine_s_configuration_is_refused_before_anything_moves(self):
+        # The page shows a person only what this machine can run, and the API is the same promise.
+        # The body is read while this machine is still this machine: once the host says it is another
+        # one, the configuration under edit is no longer offered here and that is the whole point.
+        recipe = self.body('qwen27b-q8-pair')
+        self.c.host = {**self.c.host, 'host_id': 'daisy'}
+        code, reply = self.post(self.request('qwen27b-q8-pair', recipe))
+        self.assertEqual((code, reply['code']), (400, 'unknown-configuration'))
+        self.assertIn('qwen27b-q8-pair', reply['error'])
+        self.assertIsNone(self.ops.latest())
+        self.assertEqual(self.candidates(), [])
+        self.assertFalse(self.system.draining)
+
+    def test_the_page_ships_the_dialog_and_the_door_that_opens_it(self):
+        # There is no JS harness here, so this reads the page's own source: the cheapest thing that
+        # fails if the editor is dropped, if the text is put somewhere a poll rebuilds it, or if the
+        # dialog is allowed back inside a region that is thrown away and redrawn every five seconds.
+        page = urllib.request.urlopen(self.base + '/').read().decode()
+        source = urllib.request.urlopen(self.base + '/app.js').read().decode()
+        self.assertIn('id="recipe"', page)
+        self.assertIn('id="recipe-text"', page)
+        self.assertIn('<dialog id="recipe"', page)
+        # The dialog is a direct child of the page and not inside the grid, which is the part of the
+        # document `render()` rebuilds from a signature.
+        self.assertLess(page.index('<dialog id="recipe"'), page.index('<footer>'))
+        self.assertGreater(page.index('<dialog id="recipe"'), page.index('</div>\n\n  <!-- Hand-editing'))
+        # The door is per configuration and the text is read once, when it opens.
+        self.assertIn('openRecipe(config.profile)', source)
+        self.assertIn("el('recipe-text').value = reply.recipe", source)
+        # A configuration body is a document this machine keeps, and nothing here writes markup: an
+        # id and an operator's edit are text, and they are set as text.
+        self.assertNotIn('innerHTML', source)
+        # The save is sent the way everything else on this page is sent.
+        self.assertIn("getJSON('/api/recipe'", source)
+        self.assertIn("'X-Runtime-CSRF': status.csrf_token", source)
 
 
 class PowerHttpTests(OperationFixture, unittest.TestCase):

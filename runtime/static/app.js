@@ -290,7 +290,17 @@ function rowOf(config) {
   // The row is headed by the configuration's id, not by a name, because a name belongs to a model and
   // a configuration is the decision about which models share which cards. Its id is what `Switch to
   // …` and a receipt in the log both use, so it is the honest heading for the thing being chosen.
+  // The Edit door sits beside the id rather than beside a model's name, because a configuration is
+  // what gets edited: one document describes the whole placement decision, and two models sharing a
+  // configuration share that document.
   const title = add(node('p', '', 'title'), node('span', config.profile));
+  const edit = node('button', 'Edit', 'ghost tiny');
+  edit.type = 'button';
+  edit.dataset.focus = 'recipe:door:' + config.profile;
+  edit.setAttribute('aria-label', `Hand-edit the configuration ${config.profile}`);
+  edit.disabled = !recipeDoorEnabled();
+  edit.addEventListener('click', () => openRecipe(config.profile));
+  add(title, edit);
   add(body, title, node('p', modelsOf(config).map(m => m.model).join(' + ')
     || 'This configuration names no model', 'id mono'));
   // One line per model, each with the name it is published by, the cards it would run on, and its own
@@ -420,6 +430,12 @@ function renderRegistry() {
 function select(profile) { selected = profile; actionError = ''; tellError(''); render(); }
 const controlsEnabled = () => connected && !submitting && !running() && !requestUnknown
   && status?.switching?.available !== false;
+/* Opening the editor is a read, so it is refused for far less than a switch is: a machine that is not
+   serving is exactly when its configuration has to be fixable. What closes the door is a save already
+   in flight, or a status this page has not read -- editing a document you cannot see the state of is
+   how a stale paste lands. Whether the *save* may run is the server's answer, and it is shown in the
+   dialog rather than guessed here. */
+const recipeDoorEnabled = () => connected && !recipeOpen && !recipeSaving && !requestUnknown;
 
 /* ----------------------------------------------------------------------------------- the header */
 function renderHeader() {
@@ -517,14 +533,24 @@ function renderProgress() {
   if (!operation) return;
   const target = titleOf(configFor(operation.target_profile)) || operation.target_profile;
   // A restoration is a different promise from a switch, so it is titled as one: nothing was chosen,
-  // and the point is that the previous configuration is serving again.
+  // and the point is that the previous configuration is serving again. A save is a third promise: a
+  // document was written by hand, and the point is that what this machine offers has changed -- and,
+  // when it did not come back, that it has changed back.
   const titles = operation.kind === 'restore'
     ? {running: `Restoring ${target}`, succeeded: `${target} is serving`, recovered: `${target} is serving`,
       failed: 'Restoration did not begin', 'needs-attention': 'Restoration needs attention'}
-    : {running: operation.phase === 'restoring' ? `Restoring ${titleOf(configFor(operation.from_profile))}`
-        : `Switching to ${target}`, succeeded: `${target} is ready`, failed: 'Switch did not complete',
-      recovered: `Switch failed · ${titleOf(configFor(operation.from_profile))} restored`,
-      'needs-attention': 'Recovery needs attention'};
+    : operation.kind === 'recipe'
+      ? {running: operation.phase === 'restoring'
+          ? `Restoring ${titleOf(configFor(operation.from_profile))}`
+          : `Saving ${target}`,
+        succeeded: `${target} is saved and serving`,
+        failed: 'The save did not complete',
+        recovered: `Save failed · ${target} is as it was`,
+        'needs-attention': 'The save needs attention'}
+      : {running: operation.phase === 'restoring' ? `Restoring ${titleOf(configFor(operation.from_profile))}`
+          : `Switching to ${target}`, succeeded: `${target} is ready`, failed: 'Switch did not complete',
+        recovered: `Switch failed · ${titleOf(configFor(operation.from_profile))} restored`,
+        'needs-attention': 'Recovery needs attention'};
   el('operation-title').textContent = titles[operation.status] || 'Result';
   const elapsed = Math.max(0, Math.floor(((operation.finished_at ? Date.parse(operation.finished_at)
     : Date.now()) - Date.parse(operation.started_at)) / 1000));
@@ -555,7 +581,10 @@ function renderProgress() {
     : operation.status === 'needs-attention'
       ? (operation.kind === 'restore'
         ? 'Nothing is serving yet. The runtime schedules the next attempt itself, and the button above runs it again.'
-        : 'Check current runtime health and follow the documented recovery procedure.') : '';
+        : operation.kind === 'recipe'
+          ? 'The save did not complete. The recipe is back as it was; check current runtime health and '
+            + 'follow the documented recovery procedure.'
+          : 'Check current runtime health and follow the documented recovery procedure.') : '';
 }
 function secondsUntil(timestamp) {
   const seconds = Math.round((Date.parse(timestamp) - Date.now()) / 1000);
@@ -1382,6 +1411,7 @@ function render() {
   const focus = keepFocus();
   renderPower();
   renderSets();
+  renderRecipe();
   // One guard over the whole render: a page that has drawn half its facts and stopped is worse than
   // one that says it cannot read the runtime, because half a picture of a serving machine is what an
   // operator trusts and then acts on.
@@ -1412,6 +1442,12 @@ let powerPatch = null, powerGate = {};
 let powerCustom = false, powerSignature = '';
 let setsBusy = false, setsError = '', setsReply = '', setName = '', setsOmit = {}, setsGate = false,
     setsSignature = '';
+/* The recipe editor is open on one configuration at a time, and its text is a draft and not a fact:
+   the fact is what this machine stores, and that is read once when the door is opened so that a poll
+   landing mid-sentence cannot rebuild the box under the caret. `recipeActive` remembers which
+   configuration is open and whether the server says it is the one serving, because the cost of saving
+   it is a different sentence for each. */
+let recipeOpen = null, recipeActive = false, recipeSaving = false, recipeError = '', recipeLoading = false;
 function schedule(delay) { clearTimeout(timer); timer = setTimeout(tick, delay); }
 try { pending = JSON.parse(sessionStorage.getItem('runtime-switch-request')); } catch (_) { /* may be disabled */ }
 if (pending && typeof pending.request_id !== 'string') pending = null;
@@ -1535,6 +1571,111 @@ async function saveAlias(model, alias) {
     await tick();
   }
 }
+/* Hand-editing a configuration, and the one act on this page that writes a document rather than
+   choosing between documents. It is sent the way everything else here is sent -- CSRF header, same
+   body rules, and the same refusal to imagine what happened if the answer never arrives -- but it is
+   an operation and not a rename: saving the configuration that is serving drains and reloads it, so
+   the receipt has to survive a refresh and the progress panel has to say what is happening.
+
+   The text is read once, when the door opens, and is deliberately absent from every render signature.
+   A five-second poll that rebuilt the box would drop the caret out of a half-edited body, and a body
+   this long is edited in sentences, not in one paste. */
+const recipeDialog = () => el('recipe');
+/* The one writer of the Save button. Whether a save may run is the server's answer and arrives with
+   every status poll, so the button has to follow it -- but the *text* must not be touched here, or a
+   poll landing mid-sentence would drop the caret out of a body this long. Availability is therefore
+   drawn and the document is not. */
+function renderRecipe() {
+  if (!recipeOpen) return;
+  const save = el('recipe-save');
+  const gate = status?.recipe_editing;
+  const blocked = recipeSaving || (gate && gate.available === false);
+  save.disabled = blocked;
+  save.textContent = recipeSaving ? 'Saving…' : 'Save';
+  const why = recipeSaving ? '' : (gate && gate.available === false) ? gate.reason : '';
+  const line = el('recipe-blocked');
+  line.hidden = !why;
+  if (line.textContent !== why) line.textContent = why;
+}
+function closeRecipe() {
+  recipeOpen = null; recipeActive = false; recipeSaving = false; recipeError = ''; recipeLoading = false;
+  const dialog = recipeDialog();
+  if (dialog.open) dialog.close();
+  render();
+}
+async function openRecipe(profile) {
+  if (recipeOpen || recipeLoading) return;
+  recipeLoading = true; recipeError = ''; tellError('');
+  try {
+    const reply = await getJSON('/api/recipe/' + encodeURIComponent(profile));
+    recipeOpen = reply.profile; recipeActive = !!reply.active;
+    el('recipe-text').value = reply.recipe;
+    el('recipe-title').textContent = `Editing ${reply.profile}`;
+    el('recipe-sub').textContent = recipeActive
+      ? 'This is the configuration serving now.'
+      : 'This configuration is registered but not serving.';
+    el('recipe-note').textContent = recipeActive
+      ? 'Saving re-renders it and, if the launch it describes has changed, reloads it: existing requests '
+        + 'finish first and new requests pause while the models it names come up. If the save does not '
+        + 'come back, the configuration that was serving is restored and this body goes back as it was.'
+      : 'Saving registers it. Nothing is drained or reloaded, unless the published list of service IDs '
+        + 'this machine offers moves -- in which case the catalog is republished and no backend is '
+        + 'recreated. If the save does not come back, this body goes back as it was.';
+    const bytes = new TextEncoder().encode(reply.recipe).length;
+    el('recipe-facts').textContent = `${bytes.toLocaleString()} bytes as this machine stores it. `
+      + 'The id has to keep matching the file it is filed in; giving a configuration another name is a '
+      + 'rename, and a rename is a row in this machine\'s record.';
+    el('recipe-error').hidden = true;
+    recipeDialog().showModal();
+    el('recipe-text').focus();
+  } catch (error) {
+    recipeOpen = null;
+    tellError(error.httpStatus && error.httpStatus < 500 ? error.message
+      : 'That configuration could not be opened. Nothing was changed.');
+  } finally {
+    recipeLoading = false;
+    render();
+  }
+}
+async function saveRecipe() {
+  if (!recipeOpen || recipeSaving) return;
+  recipeSaving = true; recipeError = '';
+  el('recipe-error').hidden = true;
+  // The button is `renderRecipe`'s to draw, not this function's: it follows the server's answer on
+  // every poll, and writing it here too would let a slow poll overwrite "Saving…" with "Save".
+  renderRecipe();
+  const request = {profile: recipeOpen, recipe: el('recipe-text').value, request_id: uuid(),
+    expected_profile: status?.profile, expected_revision: status?.deployed_revision};
+  try {
+    const result = await getJSON('/api/recipe', {method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Runtime-CSRF': status.csrf_token},
+      body: JSON.stringify(request)}, 30000);
+    setOperation(result.operation);
+    closeRecipe();
+    lastStatus = 0;   // Show the new configuration the moment the runtime has it, not on the next poll.
+    schedule(1000);
+  } catch (error) {
+    // A refusal is the rule the body broke, and it belongs in the dialog next to the text that broke
+    // it -- the operator should not have to reopen the editor to read it, nor lose the edit to it.
+    recipeError = error.httpStatus && error.httpStatus < 500 ? error.message
+      : 'Connection lost while saving. The runtime is checking whether it was accepted.';
+    el('recipe-error').textContent = recipeError;
+    el('recipe-error').hidden = false;
+  } finally {
+    recipeSaving = false;
+    renderRecipe();
+    render();
+  }
+}
+el('recipe-save').addEventListener('click', saveRecipe);
+el('recipe-cancel').addEventListener('click', closeRecipe);
+// Escape is the dialog's own, and so is a click on the backdrop: both mean "leave it as it was".
+recipeDialog().addEventListener('cancel', event => { event.preventDefault(); closeRecipe(); });
+recipeDialog().addEventListener('click', event => { if (event.target === recipeDialog()) closeRecipe(); });
+// Closing the tab or refreshing mid-edit does not lose the receipt: the server keeps it, and the next
+// status shows the operation whether or not this page is still open.
+el('recipe-form').addEventListener('submit', event => event.preventDefault());
+
 el('switch-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (el('apply').disabled) return;

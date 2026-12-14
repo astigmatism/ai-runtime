@@ -22,7 +22,7 @@ import copy
 import shutil
 from pathlib import Path
 
-from runtime.config import machine_registry, read
+from runtime.config import machine_registry, read, require
 from runtime.system import atomic_json
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,3 +105,50 @@ def load_alone(destination, configuration):
     loaded['models'] = [*(loaded.get('models') or []), TRIAL]
     atomic_json(destination / (configuration + '.json'), loaded)
     return TRIAL
+
+
+def deployment(destination, host_id='rosalina', **host_changes):
+    """A machine the shape a real deployment has: one machine, its own home, and nothing else in it.
+
+    The fixture home above is deliberately shared by two machines, because what separates one machine
+    from another is a body's own `hosts` line and not a directory per box. A deployment is not like
+    that: its `profiles_dir` holds the configurations of the one machine that runs it, and every
+    configuration in it renders on that machine's cards.
+
+    That difference is not cosmetic. An act that lands a configuration renders the whole registry out
+    of the home it is landing into -- which is what makes a body that only works beside the others it
+    was measured against say so before anything is drained -- and a configuration of another machine
+    cannot be rendered here at all. So a home holding one makes every such act refuse, for a reason
+    that has nothing to do with the configuration being landed. This builds the deployment's shape: a
+    copy of the home trimmed to the configurations `host_id` offers, and the host that reads them.
+
+    Returns the config directory, the trimmed home, and the host -- the same contract as `tree`, so a
+    test can use either and re-point a controller at the result.
+    """
+    destination = Path(destination)
+    config, home, host = tree(destination, **host_changes)
+    host = {**host, 'host_id': host_id}
+    record = read(home / 'registry.json')
+    offered = [name for name in record['profiles']
+        if host_id in (read(home / (name + '.json')).get('hosts') or [])]
+    require(offered, 'No fixture configuration is built for ' + repr(host_id))
+    kept = set(offered)
+    for name in record['profiles']:
+        if name not in kept:
+            (home / (name + '.json')).unlink()
+    record['profiles'] = offered
+    # A rename or a retirement has to point at a configuration that is still here, and a default has
+    # to be one this machine offers: both are refused otherwise, and both would name a body just cut.
+    for field in ('renamed', 'retired'):
+        record[field] = {old: new for old, new in (record.get(field) or {}).items() if new in kept}
+    if record.get('default_profile') is not None and record['default_profile'] not in kept:
+        del record['default_profile']
+    atomic_json(home / 'registry.json', record)
+    # A model body that only the cut configurations loaded is now a stray, and the record beside the
+    # bodies refuses a directory holding one. The same expression `machine_registry` uses to decide.
+    loads = {model for name in offered
+        for model in (read(home / (name + '.json')).get('models') or []) if isinstance(model, str)}
+    for path in sorted(home.glob('*.json')):
+        if path.name != 'registry.json' and path.stem not in kept and path.stem not in loads:
+            path.unlink()
+    return config, home, host

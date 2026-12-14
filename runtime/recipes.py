@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .config import (
+    configurations_for,
     digest,
     machine_registry,
     models_of,
@@ -19,9 +20,11 @@ from .config import (
     read,
     render,
     require,
+    resolve_profile,
+    unknown_profile,
 )
 from .recipe import CACHE, VERSION, named
-from .system import atomic_json, lock
+from .system import atomic_json, atomic_text, lock
 
 
 def checksum(stream):
@@ -322,42 +325,195 @@ def exchange(first, second):
         raise OSError(code, os.strerror(code))
 
 
+def install_locked(controller, directory, expected, operation_id=None, progress=lambda phase: None):
+    """The exchange and the transaction, for a caller that already holds both maintenance locks.
+
+    Split from `install` for the same reason `Controller._transition_locked` is split from
+    `transition`. A browser operation holds these two locks for the whole life of its worker, and
+    `flock` refuses a second descriptor on the same file inside one process, so an install reached
+    from the page would deadlock against itself if it tried to take them again. The CLI keeps calling
+    `install`, which takes the locks and delegates; nothing about what it validates has changed.
+    """
+    state = controller.state
+    active = controller.load('active.json')
+    require(active and active['revision'] == controller.revision, 'Controller revision changed')
+    home = profiles_home(controller.config_dir, controller.host)
+    require(
+        home.is_dir()
+        and not home.is_symlink()
+        and home.parent == state
+        and directory.parent == state
+        and directory.name.startswith('recipe-candidate-')
+        and not directory.is_symlink()
+        and directory != home,
+        'Unsafe candidate directory',
+    )
+    bundles = preview(controller.config_dir, controller.host, directory)
+    name = active['bundle']['profile']
+    require(name in bundles, 'Active recipe must be retained')
+    require(expected == fingerprint(controller, directory, bundles), 'Preview changed. Preview again.')
+    for bundle in bundles.values():
+        controller.switchable(bundle)
+        controller.prepare(bundle)
+    require(
+        expected
+        == fingerprint(controller, directory, preview(controller.config_dir, controller.host, directory)),
+        'Candidate changed during validation',
+    )
+    exchange(directory, home)
+    try:
+        result = controller._transition_locked(name, operation_id=operation_id, progress=progress)
+    except BaseException:
+        exchange(directory, home)
+        raise
+    return result
+
+
 def install(controller, directory, expected):
     """Re-render, validate all services, exchange registries, then use the ordinary transaction."""
     state = controller.state
     with lock(state / 'update.lock'), lock(state / 'runtime.lock'):
-        active = controller.load('active.json')
-        require(active and active['revision'] == controller.revision, 'Controller revision changed')
-        home = profiles_home(controller.config_dir, controller.host)
-        require(
-            home.is_dir()
-            and not home.is_symlink()
-            and home.parent == state
-            and directory.parent == state
-            and directory.name.startswith('recipe-candidate-')
-            and not directory.is_symlink()
-            and directory != home,
-            'Unsafe candidate directory',
-        )
-        bundles = preview(controller.config_dir, controller.host, directory)
-        name = active['bundle']['profile']
-        require(name in bundles, 'Active recipe must be retained')
-        require(expected == fingerprint(controller, directory, bundles), 'Preview changed. Preview again.')
-        for bundle in bundles.values():
-            controller.switchable(bundle)
-            controller.prepare(bundle)
-        require(
-            expected
-            == fingerprint(controller, directory, preview(controller.config_dir, controller.host, directory)),
-            'Candidate changed during validation',
-        )
-        exchange(directory, home)
-        try:
-            result = controller._transition_locked(name)
-        except BaseException:
-            exchange(directory, home)
-            raise
-        return result
+        return install_locked(controller, directory, expected)
+
+
+def stage(controller):
+    """A private copy of this machine's home: an edit that has not landed yet.
+
+    The candidate is a whole home and not one file because the exchange that lands it is an exchange
+    of directories -- `install_locked` swaps the two names atomically, so a machine is never left
+    holding half of an edit. Copying the home is also what makes the preview honest: every
+    configuration this machine offers is rendered out of the same directory that will be installed,
+    so a body that only works beside the others it was measured against says so here, before
+    anything is drained, rather than at the next boot.
+    """
+    home = profiles_home(controller.config_dir, controller.host)
+    directory = Path(tempfile.mkdtemp(prefix='recipe-candidate-', dir=controller.state))
+    shutil.copytree(home, directory, dirs_exist_ok=True)
+    return directory
+
+
+class NotOffered(RuntimeError):
+    """A configuration this host does not offer: unknown, retired, or built for another machine.
+
+    Its own type because the surface that reads a body has to tell "there is no such configuration
+    here" -- which is the caller's question to answer and a 404 -- apart from "this machine could
+    not read the one you asked for", which is a fault of the machine and not of the question.
+    Matching on the words of a refusal is how those two come to be confused.
+    """
+
+
+def read_body(controller, profile):
+    """One configuration as this machine stores it: the id it resolves to, and the exact text of its body.
+
+    The text and not a re-rendering, because the point of showing it is to edit it. What a body
+    carries is this machine's own data -- container-internal mount targets, engine identities, the
+    operator's own notes about what was measured -- and no host path and no credential, which is
+    what lets a page show a whole configuration rather than a summary of one.
+    """
+    name = resolve_profile(profile, controller.config_dir, controller.host)
+    if name not in configurations_for(controller.config_dir, controller.host):
+        raise NotOffered(unknown_profile(profile, controller.config_dir, controller.host))
+    path = profiles_home(controller.config_dir, controller.host) / (name + '.json')
+    require(path.is_file(), name + ': no configuration body at ' + str(path))
+    return name, path.read_text()
+
+
+def check_edit(profile, text):
+    """What is wrong with an edited body, in words a person can act on, or None.
+
+    Only the things a person gets wrong by hand are checked here: is it JSON, is it a configuration,
+    does it still call itself what the file it is filed in is named. Everything that needs the asset
+    library, the cards, the engine or the router is left to the install, which checks it under both
+    locks against the whole registry -- and a refusal there costs a drain, where a refusal here
+    costs nothing but a keystroke. The messages are about the operator's own document and name no
+    path, which is what makes them safe to show verbatim.
+    """
+    try:
+        body = json.loads(text)
+    except ValueError as error:
+        return 'This is not JSON this revision can read: ' + str(error)
+    if not isinstance(body, dict):
+        return 'A configuration is a JSON object, and what was saved is ' + type(body).__name__ + '.'
+    identifier = body.get('id')
+    if not isinstance(identifier, str) or not identifier:
+        return ('This body states no id. It must call itself ' + profile +
+            ', the name of the file it is filed in, and an edit keeps the configuration it edits.')
+    if identifier != profile:
+        return ('This body calls itself ' + identifier + ' and is filed as ' + profile +
+            '. Giving a configuration another name is a rename, and a rename is a row in this '
+            'machine\'s record and not a line in a body.')
+    if 'schema_version' in body:
+        if body['schema_version'] != VERSION:
+            return ('Unknown recipe version ' + json.dumps(body['schema_version'])
+                + '; this revision reads version ' + str(VERSION) + ' of a configuration.')
+        if not (isinstance(body.get('services'), list) and body['services']):
+            return 'A version ' + str(VERSION) + ' recipe needs at least one service.'
+    return None
+
+
+def edit(controller, profile, text, record=lambda fields: None, progress=lambda phase: None,
+         operation_id=None):
+    """Land one hand-edited configuration body, and redeploy it when it is the one serving.
+
+    This is the runbook's stage -- edit -- preview -- install reached from a browser instead of a
+    terminal, and it is the same act: a private copy of the machine's home, the edited body written
+    into it, every configuration this machine offers rendered out of that copy, and the two directory
+    names exchanged atomically before the ordinary transaction runs. An edit to the configuration
+    that is serving therefore redeploys it, because the transaction is the one a switch runs; an edit
+    to any other changes what the machine offers and republishes the catalog if that moved.
+
+    `record` is handed the facts that have to survive a crash before the exchange happens -- above
+    all the body as it was, which is the way back.
+    """
+    name, before = read_body(controller, profile)
+    refusal = check_edit(name, text)
+    require(refusal is None, refusal)
+    directory = stage(controller)
+    try:
+        atomic_json(directory / (name + '.json'), json.loads(text))
+        expected = fingerprint(controller, directory, preview(controller.config_dir, controller.host, directory))
+        record({'candidate': str(directory), 'profile': name, 'expected': expected,
+            # The way back, recorded before anything is exchanged: if this process stops between the
+            # swap and the end of the transaction there is no later pass that remembers it.
+            'before': before})
+        return install_locked(controller, directory, expected, operation_id=operation_id,
+            progress=progress)
+    finally:
+        # The candidate is a copy and the home is the record, and the receipt above carries the body
+        # as it was. So nothing in it is worth keeping: not after a verified save, not after a
+        # reversal, and not after a reversal that itself failed, because `revert_recipe` restores
+        # from the receipt rather than from this directory. Leaving it behind would also leave a
+        # machine accumulating a directory per edit, which is how a state directory starts to
+        # describe itself less honestly than it does.
+        discard(directory)
+
+
+def discard(directory):
+    """Forget a candidate directory. It is a copy, and the home is the record."""
+    shutil.rmtree(Path(directory), ignore_errors=True)
+
+
+def restore_body(controller, profile, text):
+    """Put one configuration body back to the text it had before an edit that did not finish.
+
+    A failed edit is already undone by the exchange `install_locked` reverses, so this is for the
+    case that reversal cannot cover: the process stopped between swapping the directories and
+    finishing the transaction. The machine then holds a body nobody verified while the release on
+    record is the one that served, and the next boot would render the unverified body and find out
+    the hard way. Writing the pre-edit text back is idempotent, asks nothing of the candidate
+    directory, and leaves the home agreeing with the release that is actually serving. Returns
+    whether anything changed.
+    """
+    name = resolve_profile(profile, controller.config_dir, controller.host)
+    path = profiles_home(controller.config_dir, controller.host) / (name + '.json')
+    require(path.is_file(), name + ': no configuration body at ' + str(path))
+    if path.read_text() == text:
+        return False
+    # The text and not a re-parse of it: putting a document back means putting back the document this
+    # machine had, and re-serialising would leave it meaning the same thing while no longer being the
+    # thing that was there -- which is how a rollback starts to disagree with its own receipt.
+    atomic_text(path, text)
+    return True
 
 
 def snapshot(directory):

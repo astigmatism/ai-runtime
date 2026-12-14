@@ -375,3 +375,33 @@ footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wr
 .sets .gate p { margin: 0 }
 .sets .gate label { display: flex; gap: 8px; align-items: flex-start; margin-top: 10px; color: #e2d3c6 }
 .sets .gate input { accent-color: var(--warn); margin-top: 2px }
+
+/* Hand-editing a configuration. The dialog is the only overlay on this page, and it is a native
+   `<dialog>`: focus trapping, Escape and the backdrop come from the platform rather than from code
+   here that could get them wrong at two in the morning. Served under `style-src 'self'`, so every
+   difference in appearance is a class and nothing writes a style attribute.
+
+   The textarea is the whole point of the dialog and gets the room: a configuration body runs to
+   eighteen kilobytes and is edited in sentences, so it is monospaced, un-wrapped, and tall enough to
+   read a launch plan against without scrolling past the part being changed. */
+#recipe { border: 1px solid #3d5158; border-radius: 16px; background: var(--panel); color: #eef2f5;
+  padding: 24px; width: min(880px, calc(100vw - 32px)); max-height: calc(100vh - 48px) }
+#recipe::backdrop { background: rgb(6 11 13 / .72) }
+#recipe[open] { display: grid; gap: 14px }
+#recipe .recipe-head { display: grid; gap: 4px }
+#recipe h2 { margin: 0; font-size: 19px; letter-spacing: -.01em }
+#recipe .sub { margin: 0 }
+#recipe-text { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+  line-height: 1.55; background: #0d181c; color: #e6f0f2; border: 1px solid #2f4048; border-radius: 11px;
+  padding: 12px 14px; min-height: 46vh; resize: vertical; tab-size: 2 }
+#recipe-text:focus { outline: 2px solid #73bcae; outline-offset: 1px }
+.recipe-facts { font-size: 11.5px; color: var(--muted); margin: 0; line-height: 1.55 }
+#recipe-blocked { border: 1px solid #7a5548; background: #241a17; color: #ecd6c9; border-radius: 11px;
+  padding: 11px 13px; font-size: 12px; line-height: 1.55; margin: 0 }
+#recipe .error { color: var(--bad); font-size: 12.5px; line-height: 1.55; margin: 0 }
+.recipe-acts { display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end }
+@media (max-width: 900px) {
+  #recipe { padding: 18px 14px; width: calc(100vw - 20px) }
+  #recipe-text { min-height: 38vh; font-size: 11.5px }
+  .recipe-acts button { flex: 1 1 100% }
+}

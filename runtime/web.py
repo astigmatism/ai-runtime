@@ -9,8 +9,17 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from . import recipes
 from .operations import Operations, OperationError, public_operation
 from .power import PowerError, public_power
+
+# One budget for a request that names things -- a configuration, a card, a name -- and a second,
+# larger one for the only request that carries a whole document. A hand-edited configuration body is
+# a page of JSON: the bodies this repository ships as fixtures run to eighteen kilobytes, and a
+# machine that loads two models states both. Two hundred and fifty-six kilobytes is not a limit an
+# operator can reach by editing; it is a limit that says a paste went wrong somewhere else.
+BODY_LIMIT = 4096
+BODY_LIMITS = {'/api/recipe': 262144}
 
 
 def public_status(state):
@@ -95,6 +104,11 @@ def handler(controller, state, operations=None):
                         # The restore button needs its own availability: a runtime that refuses a
                         # switch because it is not ready is exactly when the restore is allowed.
                         status['restoring'] = operations.restore_availability()
+                        # ...and a hand edit needs its own for the same reason in reverse. A machine
+                        # that is not serving is precisely when its configuration has to be fixable,
+                        # so readiness is not part of this one; what is reported is whether anything
+                        # else owns the machine right now.
+                        status['recipe_editing'] = operations.recipe_availability()
                     if operation and operation['status'] == 'running':
                         status['ready'] = False
                 if path == '/healthz':
@@ -108,6 +122,30 @@ def handler(controller, state, operations=None):
                     self.send(200, public_operation(operation))
                 else:
                     self.send(404, {'error': 'Operation not found'})
+            elif path.startswith('/api/recipe/') and controller:
+                # Reading a configuration is not an operation: it changes nothing, drains nothing and
+                # has no receipt to survive a reload with. It is a read of a document this machine
+                # keeps, offered so a page can show a whole configuration rather than a summary of
+                # one -- and so an operator can edit it by hand. The segment is validated by the
+                # lookup itself, which refuses anything this host does not offer.
+                try:
+                    profile, body = recipes.read_body(controller, path.removeprefix('/api/recipe/'))
+                except recipes.NotOffered as error:
+                    # There is no such configuration here, and the refusal names what is offered.
+                    self.send(404, {'error': str(error)})
+                    return
+                except Exception:
+                    # This machine could not read the one that was asked for -- a home it cannot open,
+                    # a body the record offers and the directory does not hold, a file whose
+                    # permissions changed underneath it -- and every one of those is a fault of the
+                    # machine rather than of the question. It is reported as unavailable and not in
+                    # the words of a filesystem, which are how a private path reaches a browser.
+                    self.send(503, {'error': 'That configuration could not be read. Check controller '
+                        'diagnostics for the detail.'})
+                    return
+                else:
+                    self.send(200, {'profile': profile, 'recipe': body,
+                        'active': profile == (controller.load('active.json') or {}).get('bundle', {}).get('profile')})
             elif path in ('/', '/app.js', '/style.css'):
                 name, kind = {'/': ('index.html', 'text/html; charset=utf-8'),
                     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
@@ -119,7 +157,7 @@ def handler(controller, state, operations=None):
         def do_POST(self):
             route = self.path.split('?', 1)[0]
             if route not in ('/api/profile-switch', '/api/restore-last-known-good', '/api/alias',
-                    '/api/gpu-power', '/api/gpu-power-sets'):
+                    '/api/gpu-power', '/api/gpu-power-sets', '/api/recipe'):
                 self.send(405, {'error': 'Method not allowed'})
                 return
             token = self.headers.get('X-Runtime-CSRF', '')
@@ -131,14 +169,15 @@ def handler(controller, state, operations=None):
             if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
                 self.send(415, {'error': 'JSON is required'})
                 return
+            limit = BODY_LIMITS.get(route, BODY_LIMIT)
             try:
                 length = int(self.headers.get('Content-Length', '0'))
-                if self.headers.get('Transfer-Encoding') or not 0 < length <= 4096:
+                if self.headers.get('Transfer-Encoding') or not 0 < length <= limit:
                     raise ValueError('Invalid body length')
                 self.connection.settimeout(10)
                 request = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeError, TimeoutError):
-                self.send(400, {'error': 'Invalid JSON request; maximum size is 4096 bytes'})
+                self.send(400, {'error': 'Invalid JSON request; maximum size is ' + str(limit) + ' bytes'})
                 return
             # Naming a model is not an operation: it drains nothing, restarts nothing and
             # cannot leave a machine between two releases, so it does not queue behind a switch and
@@ -213,9 +252,12 @@ def handler(controller, state, operations=None):
             if not operations:
                 self.send(503, {'error': 'Runtime switching is unavailable'})
                 return
-            # The restore route is the same one action the runtime's own supervisor takes: bring
-            # back the release that last served. One button, and no reboot.
-            start = operations.start_restore if route == '/api/restore-last-known-good' else operations.start
+            # Two of these are one action the runtime's own supervisor or the picker takes: bring
+            # back the release that last served, and load the configuration that was chosen. The
+            # third lands a hand-edited body, and it is admitted the same way because it ends in
+            # the same transaction when the configuration it edits is the one serving.
+            start = {'/api/restore-last-known-good': operations.start_restore,
+                '/api/recipe': operations.start_recipe}.get(route, operations.start)
             try:
                 operation, created = start(request)
                 self.send(202 if created else 200, {'operation_id': operation['id'], 'operation': public_operation(operation)})

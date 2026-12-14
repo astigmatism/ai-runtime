@@ -1,8 +1,10 @@
 import copy
 import json
+import tempfile
 import threading
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import patch
 
 try:
@@ -14,6 +16,8 @@ except ModuleNotFoundError:
     from tests import machine
     from tests import test_controller as controller_fixture
 from models import CODING, CODING_Q6K, EVERYDAY, STRATA_SOLO
+from runtime import recipes
+from runtime.config import render
 from runtime.operations import Operations, OperationError, public_operation
 from runtime.system import atomic_json, lock, now
 
@@ -458,3 +462,274 @@ class ExclusiveOperationTests(OperationFixture, unittest.TestCase):
             self.system.inspect(NIGHT)['Config']['Cmd'].index('--threads') + 1], '17')
         self.assertTrue(any(e[0] == 'docker' for e in self.system.events))
         self.assertFalse(self.system.draining)
+
+
+ACTIVE = 'qwen27b-q8-pair'
+INACTIVE = 'qwen27b-q6k-pair'
+
+
+class RecipeFixture:
+    """A machine the shape a *deployment* has: one machine, its own home, and nothing else in it.
+
+    The shared controller fixture reads its configurations out of the checkout's own fixture home,
+    which deliberately holds two machines' bodies -- because what separates one machine from another
+    is a body's own `hosts` line and not a directory per box. That is right for rendering, and wrong
+    for an act that *lands* a configuration: such an act renders the whole registry out of the home it
+    lands into, which is what makes a body that only works beside the others it was measured against
+    say so before anything is drained, and a configuration of another machine cannot be rendered here
+    at all. On the shared home, then, every such act refuses for a reason that has nothing to do with
+    the configuration being landed.
+
+    So this fixture builds a deployment instead: `machine.deployment` trims the home to the
+    configurations one machine offers and states which machine that is. A test that saves a
+    configuration is testing that machine, and it gets a machine.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        config, self.home, host = machine.deployment(self.state)
+        self.config, self.host = config, host
+        host['router_state_dir'] = str(self.state / 'router')
+        atomic_json(self.state / 'host.json', host)
+        (self.state / 'router-token').write_text('synthetic-token')
+        self.bundle = render(config, host, ACTIVE)
+        self.system = controller_fixture.FakeSystem(self.bundle)
+        self.c = controller_fixture.Controller(config, self.state, 'a' * 40, self.system)
+        atomic_json(self.state / 'active.json',
+            {'revision': 'a' * 40, 'image': 'old-image', 'bundle': self.bundle})
+        self.prepare = patch.object(self.c, 'prepare',
+            side_effect=lambda bundle: self.system.events.append(('prepare',)))
+        self.prepare.start(); self.addCleanup(self.prepare.stop)
+        self.sleep = patch('runtime.controller.time.sleep'); self.sleep.start()
+        self.addCleanup(self.sleep.stop)
+        self.web_state = {'started': True, 'status': self.c.status()}
+        self.ops = Operations(self.c, self.web_state)
+        self.addCleanup(self.stop_worker)
+
+    def stop_worker(self):
+        if self.ops.worker:
+            self.ops.worker.join(20)
+
+    def body(self, profile):
+        return recipes.read_body(self.c, profile)[1]
+
+    def request(self, profile, recipe, **overrides):
+        return {'profile': profile, 'recipe': recipe, 'request_id': str(uuid.uuid4()),
+            'expected_profile': self.c.load('active.json')['bundle']['profile'],
+            'expected_revision': self.c.revision, **overrides}
+
+    def save(self, profile, mutate, **overrides):
+        """Read one configuration, hand-edit it, and save it the way the page does."""
+        body = json.loads(self.body(profile))
+        mutate(body)
+        operation, created = self.ops.start_recipe(
+            self.request(profile, json.dumps(body, indent=2), **overrides))
+        self.assertTrue(created)
+        self.ops.worker.join(20)
+        self.assertFalse(self.ops.worker.is_alive())
+        return self.ops.read(operation['id'])
+
+    def candidates(self):
+        return sorted(path.name for path in self.state.glob('recipe-candidate-*'))
+
+
+class RecipeOperationTests(RecipeFixture, unittest.TestCase):
+    """Saving a hand-edited configuration: the third act a browser can start on this machine.
+
+    It is neither a choice between configurations nor a restoration, and what these tests are about
+    are the three things only this layer can show: that it is admitted for far less than a switch is
+    refused for, that saving the configuration which is serving redeploys it, and that a save which
+    does not come back leaves the machine holding the body it had.
+    """
+
+    def test_saving_the_configuration_that_is_serving_redeploys_it(self):
+        # The promise the request is about: a save is not a filing cabinet. The configuration that is
+        # serving is re-rendered and reloaded, because the transaction a save runs is the one a switch
+        # runs -- and the machine is left serving what the document now says.
+        before = json.loads(self.body(ACTIVE))['context_tokens']
+        day, night = self.system.inspect(controller_fixture.DAY)['Id'], \
+            self.system.inspect(controller_fixture.NIGHT)['Id']
+        receipt = self.save(ACTIVE, lambda body: body.update(context_tokens=before + 8192))
+        self.assertEqual(receipt['status'], 'succeeded')
+        self.assertEqual(json.loads(self.body(ACTIVE))['context_tokens'], before + 8192)
+        self.assertNotEqual(self.system.inspect(controller_fixture.DAY)['Id'], day)
+        self.assertNotEqual(self.system.inspect(controller_fixture.NIGHT)['Id'], night)
+        self.assertFalse(self.system.draining)
+        # And nothing is left standing beside the machine: a state directory that accumulates a
+        # directory per edit stops describing itself as honestly as it does.
+        self.assertEqual(self.candidates(), [])
+
+    def test_saving_another_configuration_registers_it_and_reloads_nothing(self):
+        # An edit to a configuration that is not serving changes what the machine offers. It does not
+        # drain and does not recreate a backend: the launch that is running is the launch it describes.
+        day, night = self.system.inspect(controller_fixture.DAY)['Id'], \
+            self.system.inspect(controller_fixture.NIGHT)['Id']
+        events = [event for event in self.system.events if event[0] == 'docker']
+        receipt = self.save(INACTIVE, lambda body: body.update(context_tokens=body['context_tokens'] + 4096))
+        self.assertEqual(receipt['status'], 'succeeded')
+        self.assertEqual(json.loads(self.body(INACTIVE))['context_tokens'],
+            json.loads(self.body(INACTIVE))['context_tokens'])
+        self.assertEqual(json.loads(self.body(ACTIVE))['context_tokens'],
+            json.loads(self.body(ACTIVE))['context_tokens'])
+        self.assertEqual((self.system.inspect(controller_fixture.DAY)['Id'],
+            self.system.inspect(controller_fixture.NIGHT)['Id']), (day, night))
+        self.assertFalse(any(event[0] == 'docker' and 'compose' in event[1] and 'up' in event[1]
+            for event in self.system.events[len(events):]))
+        self.assertFalse(self.system.draining)
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_save_is_admitted_for_a_machine_a_switch_would_refuse(self):
+        # The asymmetry, stated as the two answers side by side. A machine that is not serving, is not
+        # ready, or has not finished its startup checks is precisely when its configuration has to be
+        # fixable -- so readiness refuses a switch and does not refuse a save.
+        self.web_state['started'] = False
+        self.web_state['status']['ready'] = False
+        with self.assertRaises(OperationError):
+            self.ops.start(self.switch_request())
+        self.assertIsNone(self.ops.recipe_blockers())
+        self.assertTrue(self.ops.recipe_availability()['available'])
+
+    def switch_request(self, profile=INACTIVE):
+        return {'profile': profile, 'request_id': str(uuid.uuid4()), 'expected_profile': ACTIVE,
+            'expected_revision': self.c.revision}
+
+    def test_a_competing_owner_refuses_a_save_and_says_which(self):
+        # What *does* refuse a save is another owner of the machine: a save exchanges the directory
+        # the whole registry is read from, and two of those at once is a race no lock ordering sets.
+        for filename, record, expected in [
+                ('router-maintenance.json', {'reserved': True}, 'router deployment'),
+                ('update-job.json', {'phase': 'controller-replacement'}, 'source deployment'),
+                ('transaction.json', {'phase': 'draining'}, 'maintenance or recovery')]:
+            with self.subTest(filename=filename):
+                self.c.save(filename, record)
+                with self.assertRaises(OperationError) as error:
+                    self.ops.start_recipe(self.request(ACTIVE, self.body(ACTIVE)))
+                self.assertEqual((error.exception.status, error.exception.code), (409, 'unavailable'))
+                self.assertIn(expected, str(error.exception))
+                (self.state / filename).unlink()
+        for filename in ('runtime.lock', 'update.lock'):
+            with lock(self.state / filename):
+                with self.assertRaises(OperationError) as error:
+                    self.ops.start_recipe(self.request(ACTIVE, self.body(ACTIVE)))
+                self.assertEqual(error.exception.code, 'busy')
+        self.assertIsNone(self.ops.latest())
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_body_that_is_not_a_configuration_is_refused_at_the_door(self):
+        # The checks that cost nothing but a keystroke are made before a receipt exists, so a typo is
+        # a refusal and not an operation that failed. Nothing is written and nothing is drained.
+        for recipe, expected in [('{oops', 'not JSON'), ('[1, 2]', 'JSON object'),
+                (json.dumps({'hosts': ['rosalina']}), 'states no id'),
+                (json.dumps({'id': 'other'}), 'calls itself'),
+                (json.dumps({'id': 'somewhere-else'}), 'calls itself')]:
+            with self.subTest(recipe=recipe[:20]):
+                with self.assertRaises(OperationError) as error:
+                    self.ops.start_recipe(self.request(ACTIVE, recipe))
+                self.assertEqual((error.exception.status, error.exception.code), (400, 'invalid-recipe'))
+                self.assertIn(expected, str(error.exception))
+        # The id has to keep matching the file it is filed in, and that is said as a rule and not as
+        # a mystery: a rename is a row in the machine's record.
+        with self.assertRaises(OperationError) as error:
+            self.ops.start_recipe(self.request(ACTIVE, json.dumps({'id': 'renamed'})))
+        self.assertIn('rename', str(error.exception))
+        self.assertIsNone(self.ops.latest())
+        self.assertEqual(self.body(ACTIVE), self.body(ACTIVE))
+
+    def test_a_stale_observation_is_refused_rather_than_guessed_at(self):
+        # The page says what it observed. If the machine moved since, saving would install a document
+        # against a launch nobody looked at, so it is refused and the page is told to refresh.
+        for key, value in [('expected_profile', INACTIVE), ('expected_revision', 'b' * 40)]:
+            with self.subTest(key=key):
+                with self.assertRaises(OperationError) as error:
+                    self.ops.start_recipe(self.request(ACTIVE, self.body(ACTIVE), **{key: value}))
+                self.assertEqual(error.exception.code, 'stale-selection')
+        self.assertIsNone(self.ops.latest())
+
+    def test_a_save_replayed_by_request_id_returns_the_same_receipt(self):
+        # A lost response must not mean two saves. The same request id is the same request, and a
+        # different body under the same id is a different request that happens to reuse a name.
+        request = self.request(ACTIVE, self.body(ACTIVE))
+        first, created = self.ops.start_recipe(request)
+        self.assertTrue(created)
+        self.ops.worker.join(20)
+        again, created_again = self.ops.start_recipe(request)
+        self.assertFalse(created_again)
+        self.assertEqual(again['id'], first['id'])
+        with self.assertRaises(OperationError) as error:
+            self.ops.start_recipe({**request, 'recipe': self.body(INACTIVE)})
+        self.assertEqual(error.exception.code, 'request-id-reused')
+
+    def test_a_save_that_does_not_come_back_puts_the_body_back(self):
+        # The rollback the request asks for, through the real failure: the edited configuration is
+        # installed, its launch does not come up, and the machine comes back serving the release that
+        # last served *and* holding the body it had. Not a verified launch described by a document
+        # nobody checked.
+        before = self.body(ACTIVE)
+        self.system.failed_ups = 1
+        receipt = self.save(ACTIVE, lambda body: body.update(context_tokens=body['context_tokens'] + 8192))
+        self.assertEqual(receipt['status'], 'recovered')
+        self.assertEqual(self.body(ACTIVE), before)
+        self.assertTrue(self.c.serving())
+        self.assertFalse(self.system.draining)
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_save_interrupted_between_the_exchange_and_the_transaction_is_put_back(self):
+        # The case the transaction's own reversal cannot cover: the process stopped after swapping the
+        # directories and before finishing. A replacement controller finds the receipt, sees the body
+        # nobody verified standing in the machine's home, and puts back the one that served.
+        before = self.body(ACTIVE)
+        edited = json.loads(before); edited['context_tokens'] += 8192
+        atomic_json(self.home / (ACTIVE + '.json'), edited)
+        candidate = self.state / 'recipe-candidate-crashed'
+        candidate.mkdir()
+        receipt = {'id': str(uuid.uuid4()), 'kind': 'recipe', 'request': {'request_id': 'crashed'},
+            'from_profile': ACTIVE, 'target_profile': ACTIVE, 'revision': self.c.revision,
+            'status': 'running', 'phase': 'draining', 'started_at': now(),
+            'candidate': str(candidate), 'before': before, 'profile': ACTIVE, 'expected': 'digest'}
+        self.ops.save(receipt)
+        self.c.save('latest-operation.json', {'id': receipt['id']})
+        self.assertNotEqual(self.body(ACTIVE), before)
+        self.ops.reconcile_interrupted()
+        resolved = self.ops.read(receipt['id'])
+        self.assertTrue(resolved.get('reverted'))
+        self.assertEqual(self.body(ACTIVE), before)
+        self.assertFalse(candidate.exists())
+        self.assertTrue(self.c.serving())
+
+    def test_a_save_that_landed_is_not_put_back_by_a_later_reconciliation(self):
+        # The other half of the same rule: a save whose transaction succeeded keeps the body it
+        # installed. Putting it back would undo the edit every time the controller restarted.
+        before = self.body(ACTIVE)
+        receipt = self.save(ACTIVE, lambda body: body.update(context_tokens=body['context_tokens'] + 8192))
+        self.assertEqual(receipt['status'], 'succeeded')
+        landed = self.body(ACTIVE)
+        self.assertNotEqual(landed, before)
+        # Reconciling again -- which happens on every status cycle, and again on every restart --
+        # must not put the edit back. Only a save that did not land is undone.
+        self.ops.reconcile_interrupted()
+        self.ops.reconcile_interrupted()
+        self.assertEqual(self.body(ACTIVE), landed)
+        self.assertNotEqual(self.ops.read(receipt['id']).get('reverted'), True)
+
+    def test_a_save_is_described_in_its_own_words(self):
+        # A save is a different promise from choosing a configuration, so it does not borrow a
+        # switch's sentence -- and the phases it genuinely shares are the same transaction, which keep
+        # the switch's words rather than being restated per kind.
+        operation, _ = self.ops.start_recipe(self.request(ACTIVE, self.body(ACTIVE)))
+        self.ops.worker.join(20)
+        receipt = self.ops.read(operation['id'])
+        self.assertEqual(public_operation(receipt)['kind'], 'recipe')
+        self.assertIn('saved', public_operation(receipt)['message'])
+        for phase, expected in [('checking', 'Checking the edited configuration'),
+                ('draining', 'Waiting for existing requests'),
+                ('loading', 'Loading the models of the selected configuration'),
+                ('verifying', 'Checking generation'), ('restoring', 'Restoring the configuration')]:
+            with self.subTest(phase=phase):
+                self.assertIn(expected, public_operation({**receipt, 'status': 'running',
+                    'phase': phase})['message'])
+        for status, expected in [('succeeded', 'saved and serving'), ('failed', 'did not complete'),
+                ('recovered', 'is back'), ('needs-attention', 'needs attention')]:
+            with self.subTest(status=status):
+                self.assertIn(expected, public_operation({**receipt, 'status': status,
+                    'phase': 'finished'})['message'])

@@ -19,14 +19,20 @@ def future(seconds):
     return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)).isoformat()
 
 
-def atomic_json(path, value):
+def atomic_text(path, text):
+    """Write text atomically, so a file is never read as half of an edit.
+
+    The same guarantee `atomic_json` gives, for a document that is already text: a configuration body
+    this machine keeps is put back byte for byte when a save that did not finish is undone, and
+    re-serialising it would leave the machine holding a document that means the same thing and is not
+    the one that was there.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as stream:
-            json.dump(value, stream, indent=2)
-            stream.write('\n')
+            stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -38,6 +44,10 @@ def atomic_json(path, value):
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+
+
+def atomic_json(path, value):
+    atomic_text(path, json.dumps(value, indent=2) + '\n')
 
 
 @contextlib.contextmanager
