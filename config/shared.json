@@ -930,6 +930,59 @@
         "--rope-scale": "ROPE_SCALE",
         "--yarn-orig-ctx": "YARN_ORIG_CTX"
       }
+    },
+    "betelgeuse-v0.10.1": {
+      "image_id": "sha256:d1434219c3333b708a64273b9a116c3c46353d5ab7c02176f297f14eb68054c7",
+      "tag": "local/betelgeuse:v0.10.1",
+      "revision": "0.10.1",
+      "release": "v0.10.1",
+      "repository": "https://github.com/Betelgeuse-AI/Betelgeuse",
+      "cuda_architectures": [
+        "86"
+      ],
+      "interface": "environment",
+      "runs_as_image_user": true,
+      "readiness_wait_seconds": 900,
+      "model_directory": "GGUF_DIR",
+      "context_environment": "BEL_CONTEXT",
+      "environment": {
+        "--model": "BEL_MODEL",
+        "--gpus": "BEL_GPUS",
+        "--host": "BEL_HOST",
+        "--port": "BEL_PORT",
+        "--temp": "BEL_TEMP",
+        "--context": "BEL_CONTEXT",
+        "--alias": "BEL_ALIAS",
+        "--glimmer-mode": "BEL_GLIMMER_MODE",
+        "--glimmer-draft": "BEL_GLIMMER_DRAFT",
+        "--glimmer-basin": "BEL_GLIMMER_BASIN",
+        "--reasoning": "BEL_REASONING"
+      },
+      "container_defaults": {
+        "read_only": false,
+        "healthcheck": {
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "http://127.0.0.1:8080/health"
+          ],
+          "interval": "30s",
+          "timeout": "5s",
+          "retries": 8,
+          "start_period": "600s"
+        },
+        "entrypoint": [
+          "/opt/betelgeuse/entrypoint.sh"
+        ]
+      },
+      "architecture": "Betelgeuse v0.10.1 (llama.cpp-derived local inference engine; MT12 lossless INT4 weight packing, fused ZipVerify, BasinKV host-backed cold tier, DFlash-2/SoloSpec speculative decoding). Host-built image of 2026-12-22 on Daisy from the verified release asset betelgeuse-0.10.1-linux-x86_64-cuda13.tar.gz (607,963,690 B, sha256 57c4bde0e4f35b8fc47b983b34cd8c24a0d4baaaba9d1522c24e5af1746ae0a1) on nvidia/cuda:13.5.1-runtime-ubuntu24.04; the archive's own installer enforces NVIDIA driver >= 580 and compute capability exactly 8.6 (SM86). The packed Glimmer backend is single-slot and single-GPU by design (docs/glimmer-server.md); no multi-GPU path is claimed. Measured on Daisy's RTX 3080 Ti (SM86, driver 595.112.07) 2026-12-22: loads to healthy in under 45 s, 11,712 MiB of 12,288 MiB VRAM at the 256K agent profile, 4.2 GiB container RSS, deterministic 54.0 tok/s full-file code generation with reasoning off, DFlash-2 draft acceptance 0.26-0.73 by content, and a fully populated 1,006,442-token context at ~1,064 tok/s prefill with exact needle retrieval. The engine's argument parser is strict: unknown flags are refused (bel-server --pack -> 'error: invalid argument: --pack'), so a Strata-shaped flag vector cannot be passed through untouched; the image entrypoint translates this engine's declared environment variables into its argument vector.",
+      "engine": "bel-server 0.10.1 from the verified release archive. Serves an OpenAI-compatible API (chat completions with tool-call grammar, reasoning_effort control) plus /health and /v1/models on its --port. The Muse Glimmer 1.5 30B FQ4_G256 target loads only in this engine (generic llama.cpp builds without FQ4_G256 cannot load it); drafts are the repository's mixed-precision DFlash-2 GGUFs (mix/32223/43224) or the SoloSpec F16 adapter. No engram/PLE slot, no MTP head, no vision shard in the served package (text-only target).",
+      "model": "Muse Glimmer 1.5 30B (Meta Superintelligence Labs, Apache-2.0), family muse-glimmer-1.5-30b, dense causal transformer with 52 layers, GQA 32/2, sliding window 2048 in a [L,L,L,G] pattern, ~29.6B parameters including the perception encoder. Served from the bit-exact FQ4_G256 conversion (4.125 bpw with metadata; MT12 packs the 417 non-embedding projections losslessly at load, ~3.04 bpw resident; the token embedding stays host-mapped). Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF on Hugging Face, revision verified 2026-12-22: target 14,381,453,504 B sha256 491054223dade2ccd591206d7186385286fd87367be4e05b6297948e8d272ac8; DFlash-mix 1,109,625,280 B sha256 a5f699b225c30505386022753e5400ff3806cd859fbcb8d94f742b4ed646a663; DFlash-43224 1,337,020,864 B sha256 c4782bc824e3618f394acb4f62fa884948007dc36845d6bf9979017b4b73c550.",
+      "reasoning_close_retry": {
+        "image_id": "sha256:d1434219c3333b708a64273b9a116c3c46353d5ab7c02176f297f14eb68054c7",
+        "why": "The engine exposes reasoning control per request (reasoning_effort) and server-wide (--reasoning off). No close-retry equivalent is shipped in v0.10.1; the flag is left unmapped until the engine grows one. Verified on the Daisy image 2026-12-22."
+      }
     }
   },
   "container_defaults": {
