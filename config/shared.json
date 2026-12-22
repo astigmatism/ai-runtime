@@ -932,7 +932,7 @@
       }
     },
     "betelgeuse-v0.10.1": {
-      "image_id": "sha256:d1434219c3333b708a64273b9a116c3c46353d5ab7c02176f297f14eb68054c7",
+      "image_id": "sha256:40fe19a354b1271ed06c5c2c5dbab7e00aba291469204d78525707c778ba90fc",
       "tag": "local/betelgeuse:v0.10.1",
       "revision": "0.10.1",
       "release": "v0.10.1",
@@ -980,7 +980,7 @@
       "engine": "bel-server 0.10.1 from the verified release archive. Serves an OpenAI-compatible API (chat completions with tool-call grammar, reasoning_effort control) plus /health and /v1/models on its --port. The Muse Glimmer 1.5 30B FQ4_G256 target loads only in this engine (generic llama.cpp builds without FQ4_G256 cannot load it); drafts are the repository's mixed-precision DFlash-2 GGUFs (mix/32223/43224) or the SoloSpec F16 adapter. No engram/PLE slot, no MTP head, no vision shard in the served package (text-only target).",
       "model": "Muse Glimmer 1.5 30B (Meta Superintelligence Labs, Apache-2.0), family muse-glimmer-1.5-30b, dense causal transformer with 52 layers, GQA 32/2, sliding window 2048 in a [L,L,L,G] pattern, ~29.6B parameters including the perception encoder. Served from the bit-exact FQ4_G256 conversion (4.125 bpw with metadata; MT12 packs the 417 non-embedding projections losslessly at load, ~3.04 bpw resident; the token embedding stays host-mapped). Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF on Hugging Face, revision verified 2026-12-22: target 14,381,453,504 B sha256 491054223dade2ccd591206d7186385286fd87367be4e05b6297948e8d272ac8; DFlash-mix 1,109,625,280 B sha256 a5f699b225c30505386022753e5400ff3806cd859fbcb8d94f742b4ed646a663; DFlash-43224 1,337,020,864 B sha256 c4782bc824e3618f394acb4f62fa884948007dc36845d6bf9979017b4b73c550.",
       "reasoning_close_retry": {
-        "image_id": "sha256:d1434219c3333b708a64273b9a116c3c46353d5ab7c02176f297f14eb68054c7",
+        "image_id": "sha256:40fe19a354b1271ed06c5c2c5dbab7e00aba291469204d78525707c778ba90fc",
         "why": "The engine exposes reasoning control per request (reasoning_effort) and server-wide (--reasoning off). No close-retry equivalent is shipped in v0.10.1; the flag is left unmapped until the engine grows one. Verified on the Daisy image 2026-12-22."
       }
     }

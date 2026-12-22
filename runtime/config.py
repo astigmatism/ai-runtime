@@ -828,8 +828,14 @@ def text_gpus(host, definition):
     require(isinstance(selected, list) and selected and all(isinstance(gpu, str) for gpu in selected),
         definition['id'] + ': text_gpu_uuids must be a nonempty list of text GPU UUIDs')
     require(len(selected) == len(set(selected)), definition['id'] + ': text_gpu_uuids repeats a card')
-    require(all(gpu in available and gpu != host.get('vision_gpu_id') for gpu in selected),
-        definition['id'] + ': text_gpu_uuids must name text GPUs in the configured group')
+    # A stated selection is a measurement of this machine, and a group is the anchor of the
+    # exclusive rule rather than a fence around a placement: Daisy's trio (3090 + 4080 +
+    # 4080 SUPER) spans the two groups the host declares, and no single group holds three
+    # cards. The selection must still name text GPUs this host declares and never the shared
+    # vision card; a model that states no selection keeps reserving its group, unchanged.
+    declared = [gpu for group in text_groups(host) for gpu in gpu_pair(host, group)]
+    require(all(gpu in declared and gpu != host.get('vision_gpu_id') for gpu in selected),
+        definition['id'] + ': text_gpu_uuids must name text GPUs this host declares')
     return list(selected)
 
 
@@ -1354,12 +1360,19 @@ def reserved_cuda_order(host, text_devices, vision):
     if bus is None:
         return cards
     declared = [gpu for pair in host['gpu_ids'].values() for gpu in pair]
+    # The list must name every card this host declares -- both text pairs and the shared vision
+    # GPU -- but it may name more: a bus_order is the host's measured statement of its own PCI
+    # bus, and a machine may carry cards it does not declare as text (Daisy's idle RTX 2080 Tis
+    # since the trio move). Those extras are ordering context, not reservations; what is checked
+    # is that every declared card appears exactly once and the order within the list is obeyed.
     require(isinstance(bus, list) and all(isinstance(item, str) for item in bus)
-        and sorted(bus) == sorted([*declared, vision]),
-        'bus_order must list every card this host declares -- both text pairs and the shared '
-        'vision GPU -- as full GPU UUIDs. The container numbers the cards it is given in the host\'s '
-        'PCI bus order, so a list that is not exactly those cards is a typo, not a placement; the '
-        'order within it is the host\'s measured statement of its bus and is obeyed as stated')
+        and len(set(bus)) == len(bus)
+        and all(gpu in bus for gpu in [*declared, vision]),
+        'bus_order must name every card this host declares -- both text pairs and the shared '
+        'vision GPU -- as full GPU UUIDs, each once. The container numbers the cards it is given '
+        'in the host\'s PCI bus order; cards physically present but not declared may also appear '
+        'and are ordering context only, while the order within the list is the host\'s measured '
+        'statement of its bus and is obeyed as stated')
     position = {gpu: index for index, gpu in enumerate(bus)}
     return sorted(cards, key=lambda gpu: position[gpu])
 

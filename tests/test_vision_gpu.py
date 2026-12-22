@@ -139,9 +139,11 @@ class VisionTests(unittest.TestCase):
 
     def test_a_bus_order_that_is_not_every_declared_card_is_refused(self):
         # The controller has no GPU access, so the bus order is the host's statement about its own
-        # cards; what render can check is that the statement names exactly the cards this host
-        # declares. A list missing a card, naming one it does not declare, or not a list at all is a
-        # typo, not a placement, and is refused rather than rendered into a mis-placed encoder.
+        # cards; what render can check is that the statement names every card this host declares,
+        # each once. A list missing a card, repeating one, or not a list at all is a typo, not a
+        # placement, and is refused rather than rendered into a mis-placed encoder. Cards the host
+        # does not declare as text may also appear -- a machine may carry cards it does not place
+        # (Daisy's idle RTX 2080 Tis) -- and they are ordering context, not reservations.
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / 'config'; shutil.copytree(ROOT / 'config', config)
             home = Path(tmp) / 'profiles'; shutil.copytree(machine.HOME, home)
@@ -152,13 +154,21 @@ class VisionTests(unittest.TestCase):
             definition['container']['environment']['CUDA_VISIBLE_DEVICES'] = '1,2'
             path.write_text(json.dumps(definition))
             for bad in ([VISION, *BASE['gpu_ids']['daytime']],
-                        [VISION, 'GPU-not-declared', *BASE['gpu_ids']['daytime'],
-                            *BASE['gpu_ids']['nighttime']],
+                        [VISION, *BASE['gpu_ids']['daytime'], *BASE['gpu_ids']['daytime']],
                         'not-a-list'):
                 host = vision_host(); host['bus_order'] = bad
                 asked = machine.stating(host, home)
                 with self.subTest(bus_order=bad), self.assertRaises(RuntimeError):
                     render(config, asked, profile)
+            # An undeclared card among the declared ones is accepted, and the reserved set still
+            # takes its order from the bus positions of the cards it contains.
+            host = vision_host()
+            host['bus_order'] = [VISION, 'GPU-not-declared', *BASE['gpu_ids']['daytime'],
+                                 *BASE['gpu_ids']['nighttime']]
+            service = render(config, machine.stating(host, home), profile)['compose']['services'][STRATA_PAIR]
+            self.assertEqual(service['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                [*BASE['gpu_ids']['daytime'], VISION])
+            self.assertEqual(service['environment']['VISION_DEVICE'], '0')
 
     def test_an_explicit_gpu_encoder_choice_is_kept_for_a_small_card(self):
         # The engine gives a card under its own reader threshold -- the CPU reader under 24 GB of

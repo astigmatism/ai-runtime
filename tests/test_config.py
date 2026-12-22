@@ -653,9 +653,13 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(first['environment']['CUDA_VISIBLE_DEVICES'], ','.join(devices))
                 if len(devices) == 2:
                     self.assertEqual(bundle['catalog']['models'][0]['vision_device'], 'CUDA1')
+            # A stated selection may now name any text GPU the host declares, including one
+            # from the other group; here it is still refused, but by the reservation check
+            # rather than the group check: the sibling model of the pair reserves that pair,
+            # so the card would be reserved twice.
             body['text_gpu_uuids'] = [host['gpu_ids']['nighttime'][0]]
             atomic_json(path, body)
-            with self.assertRaisesRegex(RuntimeError, 'configured group'):
+            with self.assertRaisesRegex(RuntimeError, 'reserves a card twice'):
                 render(config, host, body['id'])
 
     def test_ram_prompt_cache_is_shared_for_daytime_and_lowered_only_for_nighttime(self):
