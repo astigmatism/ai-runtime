@@ -1,0 +1,110 @@
+{
+ "id": "glimmer-30b",
+ "hosts": [
+  "rosalina"
+ ],
+ "display_name": "Muse Glimmer 1.5 30B Betelgeuse",
+ "variant_label": "Official INT4 FQ4_G256 \u00b7 256K agent \u00b7 DFlash-2 mix \u00b7 Betelgeuse v0.10.1 \u00b7 llama.cpp wire (llama_cpp kind)",
+ "engine": "betelgeuse-v0.10.1",
+ "container_name": "glimmer-30b",
+ "host_port": 18086,
+ "text_gpu_uuids": [
+  "GPU-day-1"
+ ],
+ "context_tokens": 262144,
+ "parallel_slots": 1,
+ "exclusive": false,
+ "gpu_group": "daytime",
+ "argument_order": [
+  "--alias",
+  "--model",
+  "--gpus",
+  "--host",
+  "--port",
+  "--temp",
+  "--context",
+  "--glimmer-mode",
+  "--glimmer-draft",
+  "--glimmer-basin",
+  "--reasoning"
+ ],
+ "arguments": {
+  "--alias": "glimmer-30b",
+  "--model": "/weights/Muse-Glimmer-1.5-30B-FQ4-G256-00001-of-00001.gguf",
+  "--gpus": "0",
+  "--host": "0.0.0.0",
+  "--port": "8080",
+  "--temp": "0",
+  "--context": "262144",
+  "--glimmer-mode": "agent",
+  "--glimmer-draft": "/weights/drafts/Muse-Glimmer-DFlash-mix.gguf",
+  "--glimmer-basin": "8",
+  "--reasoning": "on"
+ },
+ "artifacts": [
+  {
+   "path": "muse-glimmer-1.5-30b-betelgeuse/Muse-Glimmer-1.5-30B-FQ4-G256.gguf",
+   "target": "/weights/Muse-Glimmer-1.5-30B-FQ4-G256-00001-of-00001.gguf",
+   "bytes": 14381453504,
+   "sha256": "491054223dade2ccd591206d7186385286fd87367be4e05b6297948e8d272ac8"
+  },
+  {
+   "path": "muse-glimmer-1.5-30b-betelgeuse/drafts/Muse-Glimmer-DFlash-mix.gguf",
+   "target": "/weights/drafts/Muse-Glimmer-DFlash-mix.gguf",
+   "bytes": 1109625280,
+   "sha256": "a5f699b225c30505386022753e5400ff3806cd859fbcb8d94f742b4ed646a663"
+  }
+ ],
+ "container": {
+  "read_only": false,
+  "ulimits": {
+   "memlock": -1
+  },
+  "environment": {
+   "HOME": "/tmp",
+   "CUDA_VISIBLE_DEVICES": "0"
+  },
+  "networks": {
+   "router": {
+    "aliases": [
+     "glimmer-30b"
+    ]
+   }
+  },
+  "labels": {
+   "local-ai.retention": "reference-aware: the release archive and weights are released with the profile; the image is rebuilt from the pinned checksum"
+  }
+ },
+ "catalog": {
+  "backend_url": "http://glimmer-30b:8080",
+  "backend_kind": "llama_cpp",
+  "revision": "0.10.1",
+  "quantization": "official INT4 FQ4_G256 (4.125 bpw with metadata; MT12 lossless pack at load, ~3.04 bpw resident)",
+  "input_modalities": [
+   "text"
+  ],
+  "mtp": {
+   "enabled": true,
+   "type": "betelgeuse-dflash2",
+   "detail": "engine-internal DFlash-2 drafter (mix); no separate MTP runtime artifact"
+  },
+  "capability_profile": {
+   "name": "muse-glimmer-30b-betelgeuse-256k",
+   "text": true,
+   "streaming": true,
+   "vision": false,
+   "tools": true,
+   "reasoning": true,
+   "speculative": true,
+   "prompt_cache_volatile": true,
+   "prompt_cache_persistence": false,
+   "nsfw": false
+  },
+  "aliases": [
+   "glimmer-30b"
+  ]
+ },
+ "models": [
+  "glimmer-30b"
+ ]
+}

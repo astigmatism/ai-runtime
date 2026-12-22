@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import machine
 from models import ARM as ARM_ID, STRATA_SOLO
-from runtime.config import ROUTER_CONTEXT_LIMIT, read, render
+from runtime.config import ROUTER_CONTEXT_LIMIT, engine_interface, read, render, service_engine
 from runtime.controller import Controller
 from runtime.profiles import retire
 from runtime.system import atomic_json
@@ -65,6 +65,20 @@ def what_it_says(value):
 
 def refusal(code, payload):
     return urllib.error.HTTPError(REMOTE, code, 'Refused', {}, io.BytesIO(json.dumps(payload).encode()))
+
+
+def router_verifies(kind, record):
+    """The record check the deployed router runs per request (llm-router src/backend-adapters.js,
+    BackendAdapter.ensureAvailable): the strata branch accepts the environment record, and every
+    other kind demands the argv record. Which record an entry is verified against is decided by
+    the entry's kind, and by nothing else -- the engine's interface is not part of the check."""
+    if kind == 'strata':
+        return (record.get('verification') == 'docker-inspect-env'
+            and record.get('engine_sets_no_output_ceiling') is True
+            and bool(record.get('env_sha256')) and bool(record.get('container_id')))
+    return (record.get('verification') == 'docker-inspect-argv'
+        and record.get('n_predict') == -1 and record.get('reasoning_budget') == -1
+        and record.get('reasoning_effort') == 'default' and bool(record.get('container_id')))
 
 
 class Router:
@@ -614,6 +628,97 @@ class PublisherTests(unittest.TestCase):
         # a regression: while the arm was offered, every other row of this machine answered `arm` with 503
         # SERVICE_OFFLINE; now the ID is not offered at all, so a client holding it is refused by name and
         # pointed at the configuration the retirement named.
+
+    # --- the output-policy record: keyed on the kind the router reads --------------------------------
+
+    def stamped_record(self, entry):
+        """The record publish() stamped for one published entry, and the running container it names."""
+        service = next(s for s in self.bundle['manifest']['services']
+            if s['model_alias'] == entry['model'])
+        return entry['runtime_output_policy'], self.system.inspect(service['container_name'])
+
+    def test_a_strata_entry_is_published_with_the_record_the_strata_branch_accepts(self):
+        # Strata is configured by the environment and published under the strata kind, so the record
+        # names the environment that was inspected, and that is the record the router's strata
+        # branch verifies. This is the guard that keeps Strata serving: the fields the branch
+        # checks, and their provenance in the container that is actually running.
+        controller = self.build()
+        controller.publish(self.bundle)
+        for entry in self.published_document()['models']:
+            record, ci = self.stamped_record(entry)
+            self.assertEqual(entry['backend_kind'], 'strata')
+            self.assertTrue(router_verifies('strata', record))
+            self.assertEqual(record['verification'], 'docker-inspect-env')
+            self.assertEqual(record['engine_sets_no_output_ceiling'], True)
+            self.assertEqual(record['env_sha256'], hashlib.sha256(
+                json.dumps(sorted(ci['Config'].get('Env') or [])).encode()).hexdigest())
+            self.assertEqual(record['container_id'], ci['Id'])
+            self.assertEqual(record['started_at'], ci['State']['StartedAt'])
+
+    def test_a_non_strata_entry_is_published_with_the_record_every_other_kind_demands(self):
+        # The older llama.cpp engines: an argument vector to read the ceiling out of, published
+        # under the llama_cpp kind, and the record names the argv as the daemon reports it. The
+        # values are the launch's and not a hope: the renderer requires --n-predict -1,
+        # --reasoning-budget -1 and --reasoning-effort default of every launch it renders, so an
+        # uncapped record is a statement about the running container, checked here against it.
+        controller = self.build(profile=CODING)
+        controller.publish(self.bundle)
+        for entry in self.published_document()['models']:
+            record, ci = self.stamped_record(entry)
+            self.assertEqual(entry['backend_kind'], 'llama_cpp')
+            self.assertTrue(router_verifies('llama_cpp', record))
+            self.assertEqual(record['verification'], 'docker-inspect-argv')
+            self.assertEqual(record['n_predict'], -1)
+            self.assertEqual(record['reasoning_budget'], -1)
+            self.assertEqual(record['reasoning_effort'], 'default')
+            self.assertEqual(record['container_id'], ci['Id'])
+            self.assertEqual(record['started_at'], ci['State']['StartedAt'])
+            argv = ci['Config']['Cmd']
+            self.assertEqual(argv[argv.index('--n-predict') + 1], '-1')
+            self.assertEqual(argv[argv.index('--reasoning-budget') + 1], '-1')
+            self.assertEqual(argv[argv.index('--reasoning-effort') + 1], 'default')
+            self.assertEqual(record['argv_sha256'], hashlib.sha256(json.dumps(
+                (ci['Config'].get('Entrypoint') or []) + argv).encode()).hexdigest())
+
+    def test_an_environment_configured_engine_under_a_non_strata_kind_gets_the_argv_record(self):
+        # The Glimmer case, measured on both sides 2026-12-22: Betelgeuse is configured by the
+        # environment and published under the llama_cpp kind, so the two axes this record once had
+        # to agree on do not. Keyed on the engine's interface the entry was stamped with the record
+        # meant for Strata and every request through the router was refused
+        # BACKEND_LAUNCH_NOT_VERIFIED; keyed on the kind the router reads, it is stamped with the
+        # record the router's llama_cpp branch accepts. The body is the one Daisy's machine states
+        # (.state/profiles/daisy-muse-glimmer-30b.json), restated for this fixture machine's hosts
+        # line and cards; its launch states no cap flag, and bel-server's /props reports
+        # n_predict -1, so the argv record's values are true of it as well.
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        home = machine.home(Path(tmp.name) / 'profiles')
+        body = read(ROOT / 'tests' / 'fixtures' / 'glimmer-betelgeuse-body.json')
+        atomic_json(home / (body['id'] + '.json'), body)
+        stated = read(home / 'registry.json')
+        stated['profiles'] = [*stated['profiles'], body['id']]
+        atomic_json(home / 'registry.json', stated)
+        controller = self.build(profile=body['id'], host_changes={'profiles_dir': str(home)})
+        entry = self.bundle['catalog']['models'][0]
+        self.assertEqual(entry['backend_kind'], 'llama_cpp')
+        service = next(s for s in self.bundle['manifest']['services'] if s['model_alias'] == entry['model'])
+        self.assertEqual(engine_interface(service_engine(self.bundle, service['service'])), 'environment')
+        controller.publish(self.bundle)
+        published = next(m for m in self.published_document()['models'] if m['model'] == entry['model'])
+        record, ci = self.stamped_record(published)
+        self.assertTrue(router_verifies('llama_cpp', record))
+        self.assertEqual(record['verification'], 'docker-inspect-argv')
+        self.assertEqual(record['n_predict'], -1)
+        self.assertEqual(record['reasoning_budget'], -1)
+        self.assertEqual(record['reasoning_effort'], 'default')
+        self.assertNotIn('engine_sets_no_output_ceiling', record,
+            'the entry is not strata, so the record the strata branch accepts is not the one the '
+            'router verifies against its kind')
+        self.assertEqual(record['container_id'], ci['Id'])
+        self.assertEqual(record['started_at'], ci['State']['StartedAt'])
+        self.assertEqual(record['argv_sha256'], hashlib.sha256(json.dumps(
+            (ci['Config'].get('Entrypoint') or []) + (ci['Config'].get('Cmd') or [])).encode()).hexdigest())
+        self.assertEqual(ci['Config']['Cmd'], [],
+            'an environment-configured engine is given no command at all; the entrypoint is the argv')
 
 
 if __name__ == '__main__':

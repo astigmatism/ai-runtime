@@ -1268,7 +1268,15 @@ class Controller:
             service = next(x for x in bundle['manifest']['services'] if x['model_alias'] == entry['model'])
             ci = self.system.inspect(service['container_name'])
             entry['updated_at'] = now()
-            if service_engine(bundle, service['service']).get('interface') == 'environment':
+            # The record is keyed on the catalog entry's backend_kind, because that is the
+            # discriminator the router reads back: its strata branch accepts the environment record
+            # and every other kind demands the argv record. The engine's interface says how this
+            # container is configured, not which record the router will verify against -- an
+            # environment-configured engine published under a non-strata kind (Betelgeuse serving
+            # Muse Glimmer under llama_cpp) was refused by the router's llama_cpp branch while
+            # holding the record meant for strata. An entry that states no kind is every other
+            # kind, as far as the router is concerned.
+            if entry.get('backend_kind') == 'strata':
                 # No argument vector to read an output ceiling from: this engine has none, and what
                 # was inspected is its environment, so the record says so instead of naming argv.
                 entry['runtime_output_policy'] = {'verification': 'docker-inspect-env',
@@ -1276,10 +1284,15 @@ class Controller:
                     'started_at': ci['State']['StartedAt'],
                     'env_sha256': hashlib.sha256(json.dumps(sorted(ci['Config'].get('Env') or [])).encode()).hexdigest()}
                 continue
+            # The launch states no output ceiling, and the record names what was inspected: the
+            # container's argv as the daemon reports it, the entrypoint and the command it was
+            # given. An environment-configured engine is given no command at all, so its entrypoint
+            # is the argv there is to hash; the router checks the policy fields, not this digest.
+            argv = (ci['Config'].get('Entrypoint') or []) + (ci['Config'].get('Cmd') or [])
             entry['runtime_output_policy'] = {'n_predict': -1, 'reasoning_budget': -1,
                 'reasoning_effort': 'default', 'verification': 'docker-inspect-argv',
                 'verified_at': now(), 'container_id': ci['Id'], 'started_at': ci['State']['StartedAt'],
-                'argv_sha256': hashlib.sha256(json.dumps(ci['Config']['Cmd']).encode()).hexdigest()}
+                'argv_sha256': hashlib.sha256(json.dumps(argv).encode()).hexdigest()}
         catalog.update(catalog['models'][0])
         # Identify the live configuration for router clients. Bundles rendered before this field
         # existed (a recovered previous release) still get an accurate id and exclusivity.
