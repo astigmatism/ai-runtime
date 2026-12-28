@@ -58,9 +58,47 @@ def resident(file, table):
     return all(value & 1 for value in vector.raw)
 
 
+def on_tmpfs(path, proc=Path('/proc')):
+    """Whether the file lives on a tmpfs mount, whose pages cannot be evicted to swap.
+
+    The DeepSeek-V4.1 family (`strata-dsv41 --engram`) streams the table's rows and keeps no mlock
+    contract, so a RAM-only table staged there is guaranteed by the tmpfs it sits on with the
+    container's swap disabled -- the render contract requires matching memory and swap limits for
+    exactly this. This asks the kernel's own mount table, not the mount list a profile states.
+    """
+    target = str(path)
+    kind, longest = None, -1
+    for line in (proc / 'mounts').read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        mount = fields[1]
+        if (target == mount or target.startswith(mount.rstrip('/') + '/')) and len(mount) > longest:
+            kind, longest = fields[2], len(mount)
+    return kind == 'tmpfs'
+
+
+def serves(path, proc, flag):
+    """Whether a serving engine names this exact file under the family's flag."""
+    for pid in proc.glob('[0-9]*'):
+        try:
+            args = (pid / 'cmdline').read_bytes().split(b'\0')
+            if b'--serve' in args and flag in args:
+                at = args.index(flag)
+                if at + 1 < len(args) and args[at + 1] == os.fsencode(path):
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # An unrelated process may exit while enumerating /proc.
+    return False
+
+
 def check(path, proc=Path('/proc')):
     with Path(path).open('rb') as file:
         table = os.fstat(file.fileno())
+        if serves(path, proc, b'--engram'):
+            # The dsv41 family: no mlock to verify. The guarantee is the tmpfs the table was
+            # staged on and every page of it in memory, which mincore answers.
+            return on_tmpfs(path, proc) and resident(file, table)
         return serving_lock(path, proc, table) and resident(file, table)
 
 
@@ -84,5 +122,5 @@ def serving_lock(path, proc, table):
 
 if __name__ == '__main__':
     if not check(sys.argv[1]):
-        sys.exit('Strata PLE table is missing, partially resident or unlocked')
+        sys.exit('Strata PLE table is missing, partially resident, or not held in RAM')
     print('PLE locked')

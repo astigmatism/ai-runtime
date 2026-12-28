@@ -432,3 +432,321 @@ class RecipeTests(unittest.TestCase):
         recipes.pin_missing(self.host, self.home)
         self.assertNotEqual(before, recipes.snapshot(self.home))
         self.assertEqual(recipes.preview(CONFIG, self.host, self.home)['trial']['artifacts'][0]['bytes'], 5)
+
+
+DSV41_IMAGE = 'sha256:' + 'd' * 64
+DSV41_EXE = '/opt/strata/components/shapes/dsv41/engine/0.1.94-linux-x86_64-cuda-cuda13/strata-dsv41'
+
+
+class Dsv41RecipeTests(unittest.TestCase):
+    """The DeepSeek-V4.1-Flash-1214 family renders its own argv: a strict-argparse engine that
+    loads the GGUF shards directly, reads pictures through its own tower, and drafts with a single
+    DSpark GGUF. None of the packed-engine vocabulary (--pack, --native, --ple-gguf, --mtp, --spec,
+    --kv-resident) reaches its command line."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.home = self.state / 'profiles'
+        (self.home / 'library').mkdir(parents=True)
+        self.inventory = {
+            key: dict(uuid=f'GPU-{i:08x}-1234-1234-1234-123456789012', name='GPU ' + key, arch='86')
+            for i, key in enumerate('abcde')
+        }
+        bus = [card['uuid'] for card in self.inventory.values()]
+        self.host = dict(
+            host_id='test',
+            model_root=str(self.state / 'models'),
+            profiles_dir=str(self.home),
+            bus_order=bus,
+            uid=1000,
+            gid=1000,
+            gpu_ids={'daytime': bus[:2], 'nighttime': bus[2:4]},
+            vision_gpu_id=bus[4],
+        )
+        self.shared = config.read(CONFIG / 'shared.json')
+        source = '/weights/test-00001-of-00002.gguf'
+        variant = dict(
+            engine='strata-dsv41-pin',
+            quantization='IQ2_XS',
+            family='deepseek41',
+            source=source,
+            layers=40,
+            workspace='demo/data',
+            table_target='/weights/table.gguf',
+            engram='table-demo',
+            draft='dspark-demo',
+            artifacts=[
+                artifact('model/first.gguf', source),
+                artifact('model/second.gguf', '/weights/test-00002-of-00002.gguf'),
+                artifact('model/vision.gguf', '/weights/vision.gguf'),
+                artifact('model/tokenizer.json', '/weights/tokenizer/tokenizer.json'),
+            ],
+            prepared=[],
+            server=dict(
+                exe=DSV41_EXE,
+                cwd='/opt/strata/terminal',
+                tokenizer='/weights/tokenizer',
+                model_name='deepseek-v4.1-flash-demo',
+                arch='deepseek41',
+                lib_dirs=[],
+                log='/data/strata-engine.log',
+                port=8080,
+                host='0.0.0.0',
+                drafting='on',
+                own_gguf_dir='/weights',
+            ),
+            vision=dict(exe=DSV41_EXE, mmproj='/weights/vision.gguf', model=source),
+            pack='/weights',
+            native=source,
+            flags=dict(kv_formats=['int8', 'fp16'], draft_style='native'),
+            options={'--kv-streaming': 'auto', '--host': '0.0.0.0', '--port': '8080'},
+            catalog=dict(
+                backend_url='http://demo:8080', backend_kind='strata', capability_profile={'nsfw': False}
+            ),
+            container=dict(
+                read_only=False,
+                environment={},
+                mem_limit='120g',
+                memswap_limit='120g',
+            ),
+        )
+        self.variant = variant
+        self.lib = dict(
+            schema_version=2,
+            inventory=self.inventory,
+            tables={'table-demo': dict(file=artifact('model/table.gguf', '/weights/table.gguf'),
+                                       family='deepseek41', target='/weights/table.gguf')},
+            drafts={'dspark-demo': dict(family='deepseek41', target='/weights',
+                                        artifacts=[artifact('model/dspark.gguf', '/weights/dspark.gguf')])},
+            extensions={},
+            engines={'strata-dsv41-pin': dict(
+                adapter='strata-q4-e654c31512de',
+                tag='local/strata:0.2.42-dsv41-cuda13-runtime',
+                image_id=DSV41_IMAGE,
+                revision='64056e7d70b1a39ab2a69bb5bb33896e881a7bfd',
+                cuda_architectures=['75', '86', '89'],
+                reasoning_close_retry=dict(
+                    image_id=DSV41_IMAGE,
+                    why='Overlay rebuilt from the same entry point; the receipt is about the '
+                        'entry point bytes, verified at image build.',
+                ),
+            )},
+            models={'demo': {'variants': {'IQ2_XS': variant}}},
+        )
+        self.service = dict(
+            id='engine-a',
+            model='demo',
+            quantization='IQ2_XS',
+            host_port=18001,
+            placement=dict(text=['a', 'c'], vision='e'),
+            context=dict(tokens=131072, slots=1, rope_scaling='none'),
+            kv=dict(format='int8', resident_tokens=32768),
+            prefill_tokens=2048,
+            vram_reserve_mib=3072,
+            sampling='thinking',
+            engram=dict(artifact='table-demo', placement='locked_ram', stage_in_tmpfs=True),
+            draft=dict(runtime='dspark-demo', depth=3),
+        )
+        self.data = dict(schema_version=2, id='trial', hosts=['test'], services=[self.service])
+        self.registry = dict(schema_version=1, profiles=['trial'], default_profile='trial')
+        self.save()
+
+    def save(self):
+        for path, data in [
+            ('trial.json', self.data),
+            ('library/index.json', self.lib),
+            ('registry.json', self.registry),
+        ]:
+            (self.home / path).write_text(json.dumps(data))
+
+    def compile(self):
+        return recipe.compile_recipe(self.data, self.lib, self.host, self.shared)
+
+    def render(self):
+        self.save()
+        return config.render(CONFIG, self.host, 'trial')
+
+    def engine_argv(self, plan):
+        """What the pinned image's argument builder returns for this plan: the plan's args with
+        the kind adapter's engram/dspark/vision wiring appended, as serve/dsv41_kind.py builds it."""
+        args = list(plan['server']['args'])
+        if plan['vision'] is not None:
+            args += ['--mmproj', plan['server']['dsv41_mmproj'], '--vision-mode', 'gpu', '--vision-resident']
+        return args
+
+    def test_the_family_renders_its_own_argv(self):
+        compiled = self.compile()
+        plan = compiled['_plan']
+        args = plan['server']['args']
+        self.assertEqual(args[:2], ['--model', self.variant['source']])
+        for flag in ('--pack', '--native', '--native-dense-gguf', '--ple-gguf', '--ple-io',
+                     '--mtp', '--spec', '--spec-min-p', '--kv-resident', '--expert-cache',
+                     '--prefill', '--vram-reserve-mib', '--kv', '--vision',
+                     '--conversation-cache-mib', '--conversation-cache-min-tokens'):
+            self.assertNotIn(flag, args, flag + ' reached the dsv41 engine argv')
+        for flag, value in (
+            ('--engram', '/weights/table.gguf'),
+            ('--dspark-gguf', '/weights/dspark.gguf'),
+            ('--dspark-block', '3'),
+            ('--prefill-chunk', '2048'),
+            ('--reserve-mib', '3072'),
+            ('--max-context', '131072'),
+            ('--layer-split', 'auto'),
+        ):
+            self.assertIn(flag, args)
+            self.assertEqual(args[args.index(flag) + 1], value, flag)
+        # The vision card joins the engine's visible set and leads it: the engine places its own
+        # picture tower on its first device, in a stated order the serve layer must not reorder.
+        self.assertEqual(plan['server']['gpu'], [plan['vision_index'], *plan['indices']])
+        self.assertEqual(plan['server']['gpu_order'], 'as_given')
+        self.assertEqual(plan['server']['dsv41_mmproj'], '/weights/vision.gguf')
+        self.assertEqual(plan['server']['dsv41_vision_device'], 'gpu')
+        self.assertNotIn('vision', plan['server'])
+        # The table stays a declared --ple-gguf setting: tmpfs staging and the residency check
+        # anchor on it, and the render contract requires it for locked RAM.
+        self.assertEqual(compiled['arguments']['--ple-gguf'], '/weights/table.gguf')
+        # A stated cache setting remains a declared setting on dsv41 too; it just never reaches
+        # an argv this engine would refuse.
+        self.assertEqual(compiled['arguments']['--conversation-cache-mib'], 'off')
+        self.assertEqual(compiled['require_ple_ram'], True)
+        self.assertEqual(compiled['ple_tmpfs'], True)
+        self.assertEqual(plan['draft_target'], '/weights/dspark.gguf')
+        self.assertEqual(plan['engram'], 'table-demo')
+
+    def test_the_catalog_names_the_dspark_drafter(self):
+        bundle = self.render()
+        entry, = bundle['catalog']['models']
+        self.assertEqual(entry['mtp']['type'], 'dspark-3')
+        self.assertTrue(entry['mtp']['enabled'])
+        self.assertEqual(entry['input_modalities'], ['text', 'image'])
+        self.assertTrue(entry['capability_profile']['speculative'])
+        self.assertTrue(entry['capability_profile']['vision'])
+
+    def test_the_rendered_launch_carries_the_dsv41_settings(self):
+        bundle = self.render()
+        cfg = bundle['compose']['services']['engine-a']
+        decoded = recipe.decode(cfg['environment']['AI_RUNTIME_PLAN'])
+        self.assertEqual(decoded['arch'], 'deepseek41')
+        self.assertEqual(decoded['dsv41_vision_device'], 'gpu')
+        # The pinned image replaces the adapter's own, and the pin's receipt answers for it.
+        self.assertEqual(cfg['image'], 'local/strata:0.2.42-dsv41-cuda13-runtime')
+        self.assertEqual(cfg['environment']['REASONING_CLOSE_RETRY'], 'off')
+        self.assertEqual(cfg['environment']['PLE_GGUF'], '/weights/table.gguf')
+        self.assertTrue(cfg['tmpfs'][-1].startswith('/weights:rw,'))
+        # The whole reserved set is visible to the container; the engine's own child placement
+        # narrows it, which is the plan's job and not this one.
+        self.assertEqual(cfg['environment']['CUDA_VISIBLE_DEVICES'], '0,1,2')
+
+    def test_a_pin_without_a_receipt_still_answers_for_its_own_image(self):
+        # The receipt is a render-time contract, so each of these renders the whole machine.
+        del self.lib['engines']['strata-dsv41-pin']['reasoning_close_retry']
+        with self.assertRaisesRegex(RuntimeError, 'matching.*receipt'):
+            self.render()
+        # A receipt naming another image is not a statement about this one.
+        self.lib['engines']['strata-dsv41-pin']['reasoning_close_retry'] = dict(
+            image_id='sha256:' + 'e' * 64, why='Rebuilt from the same overlay.')
+        with self.assertRaisesRegex(RuntimeError, 'matching.*receipt'):
+            self.render()
+        # A receipt without a stated reason is not a receipt.
+        self.lib['engines']['strata-dsv41-pin']['reasoning_close_retry'] = dict(image_id=DSV41_IMAGE)
+        with self.assertRaisesRegex(RuntimeError, 'needs a why'):
+            self.render()
+        # And the recorded receipt for the pinned image renders, on or off.
+        self.lib['engines']['strata-dsv41-pin']['reasoning_close_retry'] = dict(
+            image_id=DSV41_IMAGE, why='Overlay rebuilt from the same entry point.',
+            entrypoint_sha256='8' * 64)
+        self.service['reasoning_close_retry'] = True
+        bundle = self.render()
+        self.assertEqual(bundle['compose']['services']['engine-a']['environment']['REASONING_CLOSE_RETRY'], 'on')
+
+    def test_live_verification_holds_the_dsv41_argv(self):
+        plan = self.compile()['_plan']
+        argv = self.engine_argv(plan)
+        cuda = ','.join(str(i) for i in plan['server']['gpu'])
+        recipe.verify_process(plan, argv, cuda)
+        tampered = list(argv)
+        tampered[tampered.index('--dspark-block') + 1] = '4'
+        with self.assertRaises(RuntimeError):
+            recipe.verify_process(plan, tampered, cuda)
+        tampered = list(argv)
+        tampered[tampered.index('--vision-mode') + 1] = 'cpu'
+        with self.assertRaises(RuntimeError):
+            recipe.verify_process(plan, tampered, cuda)
+        tampered = [a for a in argv if a != '--mmproj' and a != '/weights/vision.gguf']
+        with self.assertRaises(RuntimeError):
+            recipe.verify_process(plan, tampered, cuda)
+        tampered = list(argv)
+        tampered[tampered.index('--engram') + 1] = '/weights/other.gguf'
+        with self.assertRaises(RuntimeError):
+            recipe.verify_process(plan, tampered, cuda)
+        # The visible set must be the reserved cards, not a subset of them.
+        with self.assertRaises(RuntimeError):
+            recipe.verify_process(plan, argv, ','.join(str(i) for i in plan['indices']))
+
+    def test_the_probe_finds_the_dsv41_engine(self):
+        import contextlib
+        import io
+        import os
+
+        def probe(root):
+            buffer = io.StringIO()
+            with patch.dict(os.environ, {'STRATA_PROBE_PROC': str(root)}), contextlib.redirect_stdout(buffer):
+                exec(compile(recipe.PROBE, '<probe>', 'exec'), {})
+            return json.loads(buffer.getvalue())
+
+        root = self.state / 'proc'
+        engine = root / '42'
+        engine.mkdir(parents=True)
+        (engine / 'comm').write_text('strata-dsv41\n')
+        (engine / 'cmdline').write_bytes(
+            b'/opt/strata/components/shapes/dsv41/engine/0.1.94-linux-x86_64-cuda-cuda13/strata-dsv41'
+            b'\0--serve\0--model\0/weights/test-00001-of-00002.gguf\0'
+        )
+        (engine / 'environ').write_bytes(b'CUDA_VISIBLE_DEVICES=4,0,2\0OTHER=1\0')
+        found = probe(root)
+        self.assertIn('--serve', found['argv'])
+        self.assertIn('--model', found['argv'])
+        self.assertEqual(found['cuda'], '4,0,2')
+        # An engine that is not serving (a one-shot picture encode) is not the child to verify.
+        (engine / 'cmdline').write_bytes(b'/opt/strata/strata-dsv41\0--encode-image\0x.rgb\0')
+        self.assertEqual(probe(root), {})
+        # The packed engine is still found the way it always was.
+        packed = root / '43'
+        packed.mkdir()
+        (packed / 'comm').write_text('strata\n')
+        (packed / 'cmdline').write_bytes(b'strata\0--serve\0--pack\0/weights\0')
+        (packed / 'environ').write_bytes(b'CUDA_VISIBLE_DEVICES=0,1\0')
+        found = probe(root)
+        self.assertIn('--pack', found['argv'])
+        self.assertEqual(found['cuda'], '0,1')
+
+    def test_the_expert_cache_off_switch_is_a_bare_flag(self):
+        self.service['expert_cache'] = 0
+        compiled = self.compile()
+        plan = compiled['_plan']
+        args = plan['server']['args']
+        at = args.index('--no-expert-cache')
+        # The engine's switch takes no value: the next flag follows it, never a number.
+        self.assertTrue(args[at + 1].startswith('--'), args[at + 1])
+        argv = self.engine_argv(plan)
+        cuda = ','.join(str(i) for i in plan['server']['gpu'])
+        recipe.verify_process(plan, argv, cuda)
+        # The switch's presence is the setting, checked as such.
+        without = [a for a in argv if a != '--no-expert-cache']
+        with self.assertRaises(RuntimeError):
+            recipe.verify_process(plan, without, cuda)
+
+    def test_dsv41_refusals_name_the_rule(self):
+        for edits, expected in (
+            (dict(draft=dict(runtime='dspark-demo', depth=3, min_p=0.5)), 'confidence floor'),
+            (dict(expert_cache=5), 'on or off only'),
+            (dict(context=dict(tokens=131072, slots=1, rope_scaling='yarn', scale=2.0,
+                               original_tokens=65536)), 'own RoPE scaling'),
+        ):
+            with self.subTest(edits=edits):
+                service = {**self.service, **edits}
+                data = dict(self.data, services=[service])
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    recipe.compile_recipe(data, self.lib, self.host, self.shared)

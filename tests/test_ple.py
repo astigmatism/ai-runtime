@@ -108,3 +108,69 @@ class PleTests(unittest.TestCase):
             library.return_value.mincore.side_effect = mincore
             for self.bits, ok in [(bytes([1, 1]), True), (bytes([1, 0]), False), (bytes([0, 1]), False)]:
                 self.assertEqual(resident(f, os.fstat(f.fileno())), ok)
+
+
+class Dsv41EngramTests(unittest.TestCase):
+    """The dsv41 engine streams the engram table's rows and keeps no mlock contract. The guarantee
+    for a RAM-only table there is the tmpfs it was staged on with the container's swap disabled,
+    and every page of it in memory -- not a locked mapping of a --ple-gguf file."""
+
+    @patch('runtime.ple.resident', return_value=True)
+    def test_a_tmpfs_staged_table_served_by_the_engine_passes(self, pages):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            weights = root / 'weights'
+            weights.mkdir()
+            table = weights / 'table.gguf'
+            table.write_bytes(bytes(8000))
+            pid = root / '123'
+            pid.mkdir()
+            cmd = (
+                b'strata-dsv41\0--serve\0--model\0' + os.fsencode(weights / 'model-00001.gguf')
+                + b'\0--engram\0' + os.fsencode(table) + b'\0'
+            )
+            (pid / 'cmdline').write_bytes(cmd)
+            (root / 'mounts').write_text(
+                f'tmpfs / tmpfs rw,relatime 0 0\ntmpfs {weights} tmpfs rw,nosuid,nodev,noexec,size=1048576k 0 0\n'
+            )
+            self.assertTrue(check(table, root))
+            # Not on a tmpfs: the rows could be evicted, so the table is not RAM-resident.
+            (root / 'mounts').write_text('overlay / overlay rw,relatime 0 0\n')
+            self.assertFalse(check(table, root))
+            (root / 'mounts').write_text(
+                f'tmpfs / tmpfs rw,relatime 0 0\ntmpfs {weights} tmpfs rw,nosuid,nodev,noexec,size=1048576k 0 0\n'
+            )
+            # Not fully resident: mincore says so even though the file is on the tmpfs.
+            pages.return_value = False
+            self.assertFalse(check(table, root))
+            pages.return_value = True
+            # An engine that serves a different file is not this table's engine.
+            (pid / 'cmdline').write_bytes(cmd.replace(b'/table.gguf', b'/other.gguf'))
+            self.assertFalse(check(table, root))
+            # Nor is an engine that is not serving.
+            (pid / 'cmdline').write_bytes(cmd.replace(b'--serve', b'--pack-info'))
+            self.assertFalse(check(table, root))
+
+    def test_a_packed_engine_still_answers_for_its_mlock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            table = root / 'table'
+            table.write_bytes(bytes(8000))
+            pid = root / '123'
+            pid.mkdir()
+            (pid / 'cmdline').write_bytes(b'strata\0--serve\0--ple-gguf\0' + os.fsencode(table) + b'\0')
+            (root / 'mounts').write_text(f'overlay / overlay rw,relatime 0 0\n')
+            st = table.stat()
+            device = f'{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}'
+            (pid / 'smaps').write_text(
+                f'1000-3000 r--p 00000000 {device} {st.st_ino} /mounted/table\nRss: 8 kB\nVmFlags: rd mr lo\n'
+            )
+            (pid / 'status').write_text('VmLck: 8 kB')
+            with patch('runtime.ple.resident', return_value=True):
+                self.assertTrue(check(table, root))
+            # The tmpfs the table happens to sit on does not replace the mlock contract.
+            (pid / 'smaps').write_text(
+                f'1000-3000 r--p 00000000 {device} {st.st_ino} /mounted/table\nRss: 8 kB\nVmFlags: rd mr\n'
+            )
+            with patch('runtime.ple.resident', return_value=True):
+                self.assertFalse(check(table, root))
