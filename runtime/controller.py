@@ -1099,6 +1099,15 @@ class Controller:
         for entry in bundle['manifest']['services']:
             cfg = bundle['compose']['services'][entry['service']]
             if 'recipe' in entry and 'AI_RUNTIME_PLAN' in cfg.get('environment', {}):
+                # The probe container and the serving container both bind the service's workspace,
+                # and the daemon refuses a bind whose source is missing. A v2 service names a
+                # verified pack and has no provisioning pass that would create the directory, so
+                # this is where it is made: empty and group-writable under the model root, the
+                # same act the provisioning path performs -- with the same guidance when the model
+                # root is read-only to this process. The switch fills it.
+                for volume in cfg['volumes']:
+                    if volume.get('read_only') is False:
+                        provision_tool.ensure_workspace(self, Path(volume['source']))
                 from .recipe import check_adapter
                 check_adapter(self.system, entry, cfg)
 

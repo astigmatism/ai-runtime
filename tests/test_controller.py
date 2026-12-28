@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from models import ARM, CODING, CODING_Q6K, EVERYDAY, STRATA_DAISY, STRATA_PAIR, STRATA_SOLO
 from runtime.config import digest, model_id, read, render, service_engine
@@ -1240,3 +1240,56 @@ class EnvironmentEngineObservationTests(unittest.TestCase):
         self.assertEqual(image['gpu_uuids'], [*model['gpu_uuids'], VISION])
         self.assertEqual(image['text_gpu_uuids'], model['gpu_uuids'])
 
+
+
+class PrepareWorkspaceTests(unittest.TestCase):
+    """A v2 service's workspace is a bind the probe container and the serving container both mount,
+    and the daemon refuses a bind whose source is missing. The provisioning path creates the
+    directory for a legacy engine; a v2 service names a verified pack and has no setup pass, so
+    prepare creates it -- empty and group-writable under the model root, the same act the
+    provisioning path performs -- before anything binds it."""
+
+    def bundle_for(self, root):
+        return {
+            'compose': {'name': 'proj', 'networks': {'router': {'name': 'net'}},
+                'services': {'svc': {'image': 'local/x:1', 'container_name': 'svc',
+                    'environment': {'AI_RUNTIME_PLAN': 'e30='},
+                    'volumes': [
+                        {'type': 'bind', 'source': str(Path(root) / 'demo/model.gguf'),
+                            'target': '/weights/model.gguf', 'read_only': True},
+                        {'type': 'bind', 'source': str(Path(root) / 'demo/data'),
+                            'target': '/data', 'read_only': False},
+                    ]}}},
+            'manifest': {'services': [{'service': 'svc', 'recipe': {'indices': []}}]},
+        }
+
+    def prepare(self, controller, bundle):
+        with (
+            patch.object(Controller, 'validate', return_value={}),
+            patch.object(Controller, 'compose_path', return_value=controller.state / 'compose.yaml'),
+            patch('runtime.recipe.check_adapter') as probe,
+        ):
+            controller.prepare(bundle)
+        return probe
+
+    def test_prepare_creates_a_missing_workspace_and_leaves_a_found_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host = copy.deepcopy(HOST)
+            host['model_root'] = str(root)
+            atomic_json(root / 'host.json', host)
+            bundle = self.bundle_for(root)
+            workspace = root / 'demo' / 'data'
+            self.assertFalse(workspace.exists())
+            c = Controller(ROOT / 'config', root, 'a' * 40, Mock())
+            probe = self.prepare(c, bundle)
+            probe.assert_called_once()
+            self.assertTrue(workspace.is_dir())
+            # Group-writable, like the workspaces a host already holds: the engine writes into it
+            # as its image's user.
+            self.assertEqual(workspace.stat().st_mode & 0o777, 0o775)
+            # A workspace that exists is left exactly as it is -- the switch fills it.
+            (workspace / 'marker').write_text('serving state')
+            self.prepare(c, bundle)
+            self.assertEqual((workspace / 'marker').read_text(), 'serving state')
+            self.assertEqual(len(list(workspace.iterdir())), 1)
