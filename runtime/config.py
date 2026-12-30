@@ -93,6 +93,11 @@ REGISTRY_FIELDS = ('schema_version', 'profiles', 'renamed', 'retired', 'default_
 PAIR_GROUPS = ('daytime', 'nighttime')
 # A model running alone can select from every text group in the host inventory.
 EXCLUSIVE_GROUP = 'all'
+# A model that names its cards itself, in `text_gpu_uuids`, instead of taking a pair: the
+# spelling `recipe.compile_recipe` has always given a non-solo recipe, and one an
+# environment-configured engine profile may state too. It is not a group and reserves no
+# group; the selection is the placement, and it is refused without one.
+ASSIGNED_GROUP = 'assigned'
 GPU_UUID = r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 # LLM Router's resident-catalog ceiling (RESIDENT_CONTEXT_LIMIT in the router's model-catalog.js).
 # The ladder: llm-router 7235329 and later carried 262144, the native window of the Qwen3.8 models;
@@ -764,6 +769,12 @@ def is_exclusive(definition):
     if exclusive:
         require(definition['gpu_group'] == EXCLUSIVE_GROUP,
             definition['id'] + ': an exclusive model must name the "' + EXCLUSIVE_GROUP + '" GPU group')
+    elif definition['gpu_group'] == ASSIGNED_GROUP:
+        # `assigned` is a placement, not a group: it is only a name for a selection the
+        # definition states itself, so a definition that asks for it and states none is
+        # refused here rather than at the first lookup that cannot find the group.
+        require(isinstance(definition.get('text_gpu_uuids'), list) and definition['text_gpu_uuids'],
+            definition['id'] + ': an "' + ASSIGNED_GROUP + '" GPU group needs a text_gpu_uuids selection')
     else:
         require(definition['gpu_group'] in PAIR_GROUPS, definition['id'] + ': unknown GPU group')
     return exclusive
@@ -820,6 +831,23 @@ def text_gpus(host, definition):
     """Reserve the model's group, or the ordered subset specified in its profile."""
     if '_plan' in definition:
         return definition['_plan']['text']
+    if definition.get('gpu_group') == ASSIGNED_GROUP:
+        # The selection is the placement, and no group anchors it: there is no pair to
+        # reserve first and then narrow. What the selection must name is a card this
+        # host has -- its measured bus order where the host states one, which may
+        # carry cards the pair groups do not declare, and the declared text GPUs
+        # where it does not -- and never the shared vision card. `is_exclusive` has
+        # already refused an assigned definition with no selection to read.
+        selected = definition.get('text_gpu_uuids')
+        require(isinstance(selected, list) and selected and all(isinstance(gpu, str) for gpu in selected),
+            definition['id'] + ': text_gpu_uuids must be a nonempty list of text GPU UUIDs')
+        require(len(selected) == len(set(selected)), definition['id'] + ': text_gpu_uuids repeats a card')
+        bus = host.get('bus_order')
+        pool = bus if isinstance(bus, list) and bus and all(isinstance(gpu, str) for gpu in bus) \
+            else [gpu for pair in host['gpu_ids'].values() for gpu in pair]
+        require(all(gpu in pool and gpu != host.get('vision_gpu_id') for gpu in selected),
+            definition['id'] + ': text_gpu_uuids must name GPUs this host states and never the shared vision card')
+        return list(selected)
     groups = text_groups(host) if is_exclusive(definition) else (definition['gpu_group'],)
     available = [gpu for group in groups for gpu in gpu_pair(host, group)]
     if 'text_gpu_uuids' not in definition:

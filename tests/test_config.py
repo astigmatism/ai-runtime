@@ -636,6 +636,63 @@ class ConfigurationTests(unittest.TestCase):
                         render(config, host, variant)
                     self.assertEqual(render(config, host, SOLO)['compose'], before)
 
+    def test_assigned_gpu_group_reserves_the_selection_it_states(self):
+        # `assigned` is the spelling a recipe gives a non-solo placement, and an
+        # environment-configured engine profile may state it too: the selection is
+        # the placement, no pair group anchors it, and a host that states its bus
+        # order may place a card the pair groups do not declare -- Daisy's idle
+        # 2080 Tis, which a five-card launch takes beside the pairs.
+        host = vision_host()
+        host['bus_order'] = [VISION, 'GPU-bus-only', *host['gpu_ids']['daytime'],
+            *host['gpu_ids']['nighttime']]
+        selected = ['GPU-bus-only', host['gpu_ids']['daytime'][0], host['gpu_ids']['nighttime'][0]]
+        definition = {'id': 'assigned-trial', 'exclusive': False, 'gpu_group': 'assigned',
+            'text_gpu_uuids': selected}
+        self.assertFalse(is_exclusive(definition))
+        self.assertEqual(text_gpus(host, definition), selected)
+        # A selection is refused when it states nothing, repeats a card, names a
+        # card the host does not state, or takes the shared vision card.
+        for invalid in (None, [], [selected[0], selected[0]], [VISION], ['GPU-not-stated'], 'CUDA1'):
+            with self.subTest(selection=invalid):
+                with self.assertRaisesRegex(RuntimeError, 'text_gpu_uuids'):
+                    text_gpus(host, {**definition, 'text_gpu_uuids': invalid})
+        with self.assertRaisesRegex(RuntimeError, 'needs a text_gpu_uuids selection'):
+            is_exclusive({'id': 'assigned-trial', 'exclusive': False, 'gpu_group': 'assigned'})
+        # Without a bus order the pool is the declared text GPUs, as before.
+        self.assertEqual(text_gpus(vision_host(), {**definition,
+            'text_gpu_uuids': host['gpu_ids']['daytime']}), host['gpu_ids']['daytime'])
+
+    def test_assigned_gpu_group_renders_a_selection_spanning_the_pairs(self):
+        # The trio shape with the placement stated as `assigned` instead of a solo
+        # configuration: three cards across the two pairs, the encoder by the bus
+        # order, and nothing about the launch says which pair it came from.
+        with tempfile.TemporaryDirectory() as tmp:
+            config, home, _ = machine.tree(Path(tmp))
+            host = machine.stating(vision_host(), home)
+            day = host['gpu_ids']['daytime']
+            night = host['gpu_ids']['nighttime']
+            host['bus_order'] = [VISION, *day, night[1], night[0]]
+            selected = [*day, night[0]]
+            body = read(home / (SOLO + '.json'))
+            body.update(id=SOLO + '-assigned', models=[SOLO + '-assigned'], exclusive=False,
+                gpu_group='assigned', text_gpu_uuids=selected)
+            body['arguments']['--gpus'] = '1,2,3'
+            body['container']['environment']['CUDA_VISIBLE_DEVICES'] = '1,2,3'
+            atomic_json(home / (body['id'] + '.json'), body)
+            registry = read(home / 'registry.json')
+            registry['profiles'].append(body['id'])
+            atomic_json(home / 'registry.json', registry)
+            bundle = render(config, host, body['id'])
+            cfg = bundle['compose']['services'][STRATA_SOLO]
+            self.assertEqual(cfg['deploy']['resources']['reservations']['devices'][0]['device_ids'],
+                [*selected, VISION])
+            self.assertEqual((cfg['environment']['GPUS'], cfg['environment']['VISION_DEVICE'],
+                cfg['environment']['CUDA_VISIBLE_DEVICES']), ('1,2,3', '0', '0,1,2,3'))
+            self.assertEqual(bundle['catalog']['models'][0]['text_gpu_uuids'], selected)
+            summary = next(e for e in available_profiles(config, host)['selectable']
+                if e['profile'] == body['id'])
+            self.assertEqual(summary['models'][0]['text_gpu_uuids'], selected)
+
     def test_explicit_single_card_in_a_paired_argv_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             config, home, host = machine.tree(Path(tmp))
