@@ -983,6 +983,63 @@
         "image_id": "sha256:40fe19a354b1271ed06c5c2c5dbab7e00aba291469204d78525707c778ba90fc",
         "why": "The engine exposes reasoning control per request (reasoning_effort) and server-wide (--reasoning off). No close-retry equivalent is shipped in v0.10.1; the flag is left unmapped until the engine grows one. Verified on the Daisy image 2026-12-22."
       }
+    },
+    "llama-cpp-nemochonk-e922afc6eaaf": {
+      "image_id": "sha256:1632c81cd91ef20a75105700e7f9f5c7c20b34de88259226f3c0e793b258d8b3",
+      "tag": "local/llama.cpp:nemochonk-e922afc6eaaf",
+      "revision": "e922afc6eaafefa3aafe1ef5a806643171b46841",
+      "repository": "https://github.com/NevermindNilas/glimmer-turbo",
+      "cuda_architectures": [
+        "75",
+        "86",
+        "89"
+      ],
+      "interface": "environment",
+      "runs_as_image_user": true,
+      "readiness_wait_seconds": 900,
+      "context_environment": "NEMOCHONK_CONTEXT",
+      "environment": {
+        "--model": "NEMOCHONK_MODEL",
+        "--vision": "NEMOCHONK_VISION",
+        "--vision-device": "NEMOCHONK_VISION_DEVICE",
+        "--mmproj": "NEMOCHONK_MMPROJ",
+        "--draft": "NEMOCHONK_DRAFT",
+        "--context": "NEMOCHONK_CONTEXT",
+        "--kv": "NEMOCHONK_KV",
+        "--temp": "NEMOCHONK_TEMP",
+        "--top-p": "NEMOCHONK_TOP_P",
+        "--min-p": "NEMOCHONK_MIN_P",
+        "--host": "NEMOCHONK_HOST",
+        "--port": "NEMOCHONK_PORT",
+        "--alias": "NEMOCHONK_ALIAS",
+        "--ple": "NEMOCHONK_PLE"
+      },
+      "container_defaults": {
+        "read_only": false,
+        "healthcheck": {
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "http://127.0.0.1:8080/health"
+          ],
+          "interval": "30s",
+          "timeout": "5s",
+          "retries": 8,
+          "start_period": "900s"
+        },
+        "entrypoint": [
+          "/opt/glimmer-turbo/entrypoint.sh"
+        ]
+      },
+      "architecture": "llama.cpp e922afc6eaaf (the exact tree of local/glimmer-turbo:v1, including the repo's glimmer-turbo patches) rebuilt multi-arch sm_75/sm_86/sm_89 on nvidia/cuda:13.0.0-devel-ubuntu24.04, static libs, llama-server + llama-cli. The glimmer-turbo v1 image is sm_86-only; this build carries SASS for every card in the NemoChonk pool. The nemochonk architecture, its Tekken v15 chat template (reasoning-preserving) and MXFP4 expert tensors are verified loading UD-Q4_K_XL. Four local vendored patches keep the tree compiling for sm_75 (bf16.cuh, dflash2-attn.cu, smallops-fattn.cuh, u4-kernels.cuh — see ops/reports/20261229-daisy-llama-cpp-nemochonk-image/receipt.md). The entrypoint (bind-mounted from the model root) translates NEMOCHONK_* environment variables into the llama-server argument vector; models are bind-mounted from the model root, not baked in.",
+      "engine": "llama-server from patched llama.cpp. Serves an OpenAI-compatible API plus /health (the llama.cpp wire the router's llama_cpp kind drives). MTP speculative decoding via --spec-type draft-mtp with the model's own multi-token-prediction head exported as a separate GGUF; vision projector on its own card via --mmproj-device; q8_0 KV; flash-attn on; -ngl 999 layer-split across the five text cards.",
+      "model": "NemoChonk-Nano-95B-A7B (Mistral 5 Nano Preview), family nemochonk-nano-95b-a7b, 95.2B total / 6.7B active MoE (512 routed experts top-10 + 1 shared), GDP linear-attention hybrid with DSA sparse attention, Tekken v15 tokenizer (262,144 ids), 1,048,576-token native context, text+image input. unsloth UD-Q4_K_XL (49,524,185,280 + 3,858,659,584 bytes): MXFP4 routed experts kept lossless, remaining tensors Q8_0 (top-1 98.28%, KLD 0.0016 vs the lossless reference).",
+      "vision": "ggml-org mmproj Q8_0 (1,827,190,752 bytes, sha256 8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345) on the shared RTX 3060 Ti via --mmproj-device; the language model and its MTP draft stay on the five text cards.",
+      "provisioning": {
+        "workspace_target": "/data",
+        "ready_files": []
+      }
     }
   },
   "container_defaults": {

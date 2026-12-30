@@ -796,12 +796,19 @@ class ConfigurationTests(unittest.TestCase):
         # Muse Glimmer 1.5 30B on Daisy's RTX 3080 Ti (SM86). It is registered the way the
         # strata-q4 lines were staged: the entry ships before the machine's private profiles
         # move to it, measured on the host that runs the model before the row was written here.
+        # A twelfth, 2026-12-30: llama-cpp-nemochonk-e922afc6eaaf, the multi-arch rebuild of
+        # the glimmer-turbo llama.cpp tree that serves NemoChonk-Nano-95B-A7B on Daisy's
+        # five-card pool (4080 SUPER, 4080, 3080 Ti, 2x 2080 Ti) beside the shared 3060 Ti
+        # vision card. Promoted from the host's stopgap bridge the way betelgeuse-v0.10.1 was
+        # staged: the entry ships before the machine's private profile moves to it, measured
+        # on the host that runs the model before the row was written here.
         self.assertEqual(set(engines), {'qwen38-dual-836d571',
                                         'strata-7695859aa13a', 'strata-296b59d2f73c',
                                         'strata-vision-296b59d2f73c', 'strata-sm75-296b59d2f73c',
                                         'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
                                         'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c',
-                                        QWEN4, QWEN4_ROLLBACK, 'betelgeuse-v0.10.1'})
+                                        QWEN4, QWEN4_ROLLBACK, 'betelgeuse-v0.10.1',
+                                        'llama-cpp-nemochonk-e922afc6eaaf'})
         engine = engines['qwen38-dual-836d571']
         self.assertEqual(engine['revision'], '836d57176dc699a726c55418e4f96b8ca628e1bf')
         self.assertEqual(engine['tag'], 'local/llama.cpp:qwen38-dual-836d57176dc6')
@@ -2693,10 +2700,17 @@ class ConfigurationNamingTests(unittest.TestCase):
         # fixture machine owns the RTX 3080 Ti that serves it. Its profile is staged on the machine
         # that measured it, and it renders against this table the moment that machine's record
         # carries the body. Until then the entry is an offer and not a launch.
+        # llama-cpp-nemochonk-e922afc6eaaf is named for the reason betelgeuse-v0.10.1 is named:
+        # nothing in this tree can reference it, because no model in this tree is a NemoChonk
+        # GGUF and no fixture configuration names the engine. Its profile is staged on the
+        # machine that measured it -- the five-card pool plus the shared 3060 Ti vision card --
+        # and it renders against this table the moment that machine's record carries the body.
+        # Until then the entry is an offer and not a launch.
         rollback = {'strata-7695859aa13a', 'strata-296b59d2f73c',
                     'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
                     'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c',
-                    QWEN4, QWEN4_ROLLBACK, 'betelgeuse-v0.10.1'}
+                    QWEN4, QWEN4_ROLLBACK, 'betelgeuse-v0.10.1',
+                    'llama-cpp-nemochonk-e922afc6eaaf'}
         used = set()
         for name in DEFINITIONS:
             definition = read(machine.HOME / (name + '.json'))
