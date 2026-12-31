@@ -1468,6 +1468,54 @@ def engine_vision_gpu(name, host, engine, options, environment, text_devices):
     return [*text_devices, vision], index
 
 
+def engine_dynamic_vision(name, engine, options):
+    """Whether this environment engine runs its encoder inside the text process.
+
+    Dynamic vision is a property of the engine adapter, not of the host's shared vision card.  The
+    declaration is deliberately explicit: an engine with a sidecar projector must keep the
+    ``--vision-device`` path above, while an in-engine encoder has no sidecar device to place.
+    """
+    mode = engine.get('vision_mode')
+    if mode is None:
+        return False
+    require(mode == 'dynamic', name + ': unsupported vision_mode ' + str(mode))
+    require(engine['environment'].get('--vision') is not None,
+        name + ': dynamic in-engine vision requires a --vision environment mapping')
+    require(engine['environment'].get('--vision-device') is None,
+        name + ': dynamic in-engine vision must not declare a sidecar --vision-device')
+    requested = str(options.get('--vision', 'off')).lower()
+    require(requested in ('off', 'none', 'dynamic'), name + ': --vision states ' + requested +
+        '; an in-engine dynamic adapter accepts off, none, or dynamic')
+    return requested == 'dynamic'
+
+
+def dynamic_vision_placement(host, definition, options):
+    """The main text card used by an in-engine dynamic encoder.
+
+    Basalt numbers the cards in ``--gpu`` within ``CUDA_VISIBLE_DEVICES``; the first one is the
+    main card.  Require the option to name exactly the selected text cards, so a render cannot
+    silently publish a different card from the one the engine will load.
+    """
+    text = text_gpus(host, definition)
+    raw = str(options.get('--gpu', ''))
+    parts = [part.strip() for part in raw.split(',')]
+    require(parts and all(part.isascii() and part.isdigit() for part in parts),
+        definition['id'] + ': dynamic in-engine vision requires an explicit numeric --gpu list')
+    indices = [int(part) for part in parts]
+    require(len(indices) == len(set(indices)) and set(indices) == set(range(len(text))),
+        definition['id'] + ': dynamic in-engine vision --gpu must name each selected text card once')
+    names = gpu_names(host, definition)
+    main = indices[0]
+    return {
+        'vision_gpu_uuid': text[main],
+        'vision_device': f'CUDA{main}',
+        'vision_gpu_name': names[main] if main < len(names) else None,
+        # The encoder shares the main text card with the language model.  It is exclusive only
+        # when the whole configuration is exclusive, just as for a sidecar on a dedicated card.
+        'vision_gpu_shared': not is_exclusive(definition),
+    }
+
+
 SAMPLING_PRESETS = ('off', 'thinking', 'instruct')
 
 
@@ -1872,6 +1920,7 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
             environment['VISION_DEVICE'] = str(vision_index)
     else:
         reserved, vision_index = engine_vision_gpu(name, host, engine, options, environment, text_devices)
+    dynamic = engine_dynamic_vision(name, engine, options)
     # The engine numbers the cards it is given, so two statements in a profile are statements about
     # how many cards this machine has: which ones the language model runs on (`--gpus`) and which ones
     # the container can see. Both are checked against what the host can actually place, because a
@@ -1950,6 +1999,14 @@ def environment_service(name, definition, engine, shared, host, root, ctx, slots
             vision_gpu_name=plan['vision_name'] if plan else host.get('vision_gpu_name'), mmproj_offload='gpu',
             input_modalities=['text', 'image'])
         entry['capability_profile']['vision'] = True
+    elif dynamic:
+        # Dynamic vision lives in the text engine.  There is no separate encoder reservation and no
+        # shared vision card to lend; publish the main text card instead of the host's utility card.
+        entry.update(gpu_uuids=text_devices, text_gpu_uuids=text_devices,
+            cuda_visible_devices=environment['CUDA_VISIBLE_DEVICES'], mmproj_offload='gpu',
+            vision_mode='dynamic', input_modalities=['text', 'image'],
+            **dynamic_vision_placement(host, definition, options))
+        entry['capability_profile']['vision'] = True
     else:
         entry.update(mmproj_offload='none', input_modalities=['text'])
         entry['capability_profile']['vision'] = False
@@ -1975,6 +2032,8 @@ def profile_summary(config_dir, name, shared, host=None, aliases=None):
     # environment, so it is only merged for the engines that actually receive it.
     options = {**shared['arguments'], **definition['arguments']} if engine_interface(engine) == 'argv' \
         else dict(definition['arguments'])
+    dynamic = engine_dynamic_vision(definition['id'], engine, options)
+    dynamic_placement = dynamic_vision_placement(host, definition, options) if dynamic else {}
     models = [model_summary(config_dir, model, shared, host, aliases)
         for model in models_of(config_dir, definition, host)]
     return {'profile': definition['id'],
@@ -1993,6 +2052,7 @@ def profile_summary(config_dir, name, shared, host=None, aliases=None):
             'recipe': {'quantization': options['--quant'], 'kv': options['--kv'],
                        'split': options['--layer-split'], 'draft': definition['_plan']['draft'],
                        'engram': definition['_plan']['engram']}} if '_plan' in definition else {}),
+        **dynamic_placement,
         # The service IDs of the model this configuration is named after. `service_ids` above is the
         # whole configuration; this is the one half of it, and both are published because "what would
         # answer" is a different question from "what is loaded" and neither answers the other.
@@ -2002,8 +2062,9 @@ def profile_summary(config_dir, name, shared, host=None, aliases=None):
         # on purpose, the way `render` reads it: a llama.cpp profile says so by shipping a projector,
         # an environment-configured engine by claiming images as an input modality. And a host with no
         # vision card has none, however the profile feels about it.
-        'vision_gpu': bool(definition['_plan']['vision']) if '_plan' in definition else bool(host and host.get('vision_gpu_id') and (
-            options.get('--mmproj') or 'image' in definition['catalog'].get('input_modalities', []))),
+        'vision_gpu': bool(dynamic_placement) if dynamic else (
+            bool(definition['_plan']['vision']) if '_plan' in definition else bool(host and host.get('vision_gpu_id') and (
+                options.get('--mmproj') or 'image' in definition['catalog'].get('input_modalities', [])))),
         'exclusive': is_exclusive(definition), 'parallel_slots': definition.get('parallel_slots', 1),
         **({'variant_label': definition['variant_label']} if definition.get('variant_label') else {})}
 
@@ -2075,6 +2136,8 @@ def model_summary(config_dir, definition, shared, host=None, aliases=None):
     engine = engine_of(shared, definition['id'], definition)
     options = {**shared['arguments'], **definition['arguments']} if engine_interface(engine) == 'argv' \
         else dict(definition['arguments'])
+    dynamic = engine_dynamic_vision(definition['id'], engine, options)
+    dynamic_placement = dynamic_vision_placement(host, definition, options) if dynamic else {}
     return {'model': model_id(definition), 'display_name': display_name(definition, aliases, host),
         'default_name': default_name(definition, host),
         **({'alias': aliases[model_id(definition)]}
@@ -2088,9 +2151,11 @@ def model_summary(config_dir, definition, shared, host=None, aliases=None):
             'recipe': {'quantization': options['--quant'], 'kv': options['--kv'],
                        'split': options['--layer-split'], 'draft': definition['_plan']['draft'],
                        'engram': definition['_plan']['engram']}} if '_plan' in definition else {}),
+        **dynamic_placement,
         'exclusive': is_exclusive(definition),
-        'vision_gpu': bool(definition['_plan']['vision']) if '_plan' in definition else bool(host and host.get('vision_gpu_id') and (
-            options.get('--mmproj') or 'image' in definition['catalog'].get('input_modalities', [])))}
+        'vision_gpu': bool(dynamic_placement) if dynamic else (
+            bool(definition['_plan']['vision']) if '_plan' in definition else bool(host and host.get('vision_gpu_id') and (
+                options.get('--mmproj') or 'image' in definition['catalog'].get('input_modalities', []))))}
 
 
 def offline_services(config_dir, shared, host, loaded, operator_aliases=None):

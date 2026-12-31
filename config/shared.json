@@ -1040,6 +1040,116 @@
         "workspace_target": "/data",
         "ready_files": []
       }
+    },
+    "basalt-ada-0.12.0-ada.2": {
+      "image_id": "sha256:407a356837a1e82abd40ee398475f421075aabc24b9eec39f1b3f620eed07871",
+      "tag": "local/basalt-ada:0.12.0-ada.2",
+      "revision": "0.12.0-ada.2",
+      "release": "v0.12.0-ada.2",
+      "repository": "https://github.com/KurrynDev13/Basalt-Ada",
+      "cuda_architectures": [
+        "89"
+      ],
+      "interface": "environment",
+      "runs_as_image_user": true,
+      "readiness_wait_seconds": 900,
+      "context_environment": "CONTEXT",
+      "container_defaults": {
+        "entrypoint": [
+          "/opt/basalt/basalt-runtime-entrypoint.sh"
+        ],
+        "read_only": false,
+        "ulimits": {
+          "core": 0,
+          "memlock": -1
+        },
+        "healthcheck": {
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "http://127.0.0.1:8080/health"
+          ],
+          "interval": "30s",
+          "timeout": "5s",
+          "retries": 8,
+          "start_period": "900s"
+        }
+      },
+      "environment": {
+        "--model": "MODEL",
+        "--alias": "ALIAS",
+        "--host": "HOST",
+        "--port": "PORT",
+        "--gpu": "GPU",
+        "--gpu-mode": "GPU_MODE",
+        "--max-context": "CONTEXT",
+        "--spec": "SPEC",
+        "--allowed-host": "ALLOWED_HOST"
+      },
+      "provisioning": {
+        "workspace_target": "/data",
+        "ready_files": []
+      },
+      "architecture": "Basalt-Ada v0.12.0-ada.2 (sm_89) on the CUDA 13 Strata base; house entrypoint translates profile environment into `basalt serve`.",
+      "engine": "basalt serve over the Mistral 5 Nano MXFP4 .basalt pack: OpenAI-compatible /v1/chat/completions plus /health. TP2 tensor mode on two Ada cards; native MTP drafting (verify window 3); FP8 compressed KV streamed from pinned RAM.",
+      "model": "Mistral 5 Nano Preview (NemoChonk-95B-A7B), 95.2B total / ~6.7B active MoE (512 routed experts top-10 + shared), GDP linear-attention hybrid with DSA sparse attention, 1,048,576-token native context. jesdga MXFP4 .basalt pack."
+    },
+    "basalt-ada-0.12.0-ada.2-dynamic-vision": {
+      "image_id": "sha256:98168431cbbd1150f65e19f535cfd302cfeb59c9f218e638b8efc7efc52c1f31",
+      "tag": "local/basalt-ada:0.12.0-ada.2-dynamic-vision",
+      "revision": "0.12.0-ada.2-dynamic-vision",
+      "release": "v0.12.0-ada.2-dynamic-vision",
+      "repository": "https://github.com/KurrynDev13/Basalt-Ada",
+      "cuda_architectures": [
+        "89"
+      ],
+      "interface": "environment",
+      "runs_as_image_user": true,
+      "readiness_wait_seconds": 900,
+      "context_environment": "CONTEXT",
+      "container_defaults": {
+        "entrypoint": [
+          "/opt/basalt/basalt-runtime-entrypoint.sh"
+        ],
+        "read_only": false,
+        "ulimits": {
+          "core": 0,
+          "memlock": -1
+        },
+        "healthcheck": {
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "http://127.0.0.1:8080/health"
+          ],
+          "interval": "30s",
+          "timeout": "5s",
+          "retries": 8,
+          "start_period": "900s"
+        }
+      },
+      "environment": {
+        "--model": "MODEL",
+        "--alias": "ALIAS",
+        "--host": "HOST",
+        "--port": "PORT",
+        "--gpu": "GPU",
+        "--gpu-mode": "GPU_MODE",
+        "--max-context": "CONTEXT",
+        "--spec": "SPEC",
+        "--allowed-host": "ALLOWED_HOST",
+        "--vision": "VISION"
+      },
+      "vision_mode": "dynamic",
+      "provisioning": {
+        "workspace_target": "/data",
+        "ready_files": []
+      },
+      "architecture": "Basalt-Ada v0.12.0-ada.2-dynamic-vision (sm_89) on the CUDA 13 Strata base; house entrypoint translates profile environment into `basalt serve`, including in-engine dynamic vision on the main text GPU.",
+      "engine": "basalt serve over the Mistral 5 Nano MXFP4 .basalt pack: OpenAI-compatible /v1/chat/completions plus /health. TP2 tensor mode on two Ada cards; native MTP drafting (verify window 3); FP8 compressed KV streamed from pinned RAM; dynamic image encoding borrows main-GPU workspace without a sidecar.",
+      "model": "Mistral 5 Nano Preview (NemoChonk-95B-A7B), 95.2B total / ~6.7B active MoE (512 routed experts top-10 + shared), GDP linear-attention hybrid with DSA sparse attention, 1,048,576-token native context, text+image input. jesdga MXFP4 .basalt pack with the in-engine Mistral vision encoder."
     }
   },
   "container_defaults": {

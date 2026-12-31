@@ -802,13 +802,18 @@ class ConfigurationTests(unittest.TestCase):
         # vision card. Promoted from the host's stopgap bridge the way betelgeuse-v0.10.1 was
         # staged: the entry ships before the machine's private profile moves to it, measured
         # on the host that runs the model before the row was written here.
+        # A thirteenth and fourteenth, 2026-12-31: the original Basalt-Ada text-only pin retained
+        # for rollback and its dynamic-vision launcher successor, both registered together so the
+        # active legacy profile and its embedded copies can move without losing the old render.
         self.assertEqual(set(engines), {'qwen38-dual-836d571',
                                         'strata-7695859aa13a', 'strata-296b59d2f73c',
                                         'strata-vision-296b59d2f73c', 'strata-sm75-296b59d2f73c',
                                         'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
                                         'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c',
                                         QWEN4, QWEN4_ROLLBACK, 'betelgeuse-v0.10.1',
-                                        'llama-cpp-nemochonk-e922afc6eaaf'})
+                                        'llama-cpp-nemochonk-e922afc6eaaf',
+                                        'basalt-ada-0.12.0-ada.2',
+                                        'basalt-ada-0.12.0-ada.2-dynamic-vision'})
         engine = engines['qwen38-dual-836d571']
         self.assertEqual(engine['revision'], '836d57176dc699a726c55418e4f96b8ca628e1bf')
         self.assertEqual(engine['tag'], 'local/llama.cpp:qwen38-dual-836d57176dc6')
@@ -2706,11 +2711,15 @@ class ConfigurationNamingTests(unittest.TestCase):
         # machine that measured it -- the five-card pool plus the shared 3060 Ti vision card --
         # and it renders against this table the moment that machine's record carries the body.
         # Until then the entry is an offer and not a launch.
+        # The two Basalt-Ada pins are likewise staged on Daisy: the old text-only image is the
+        # rollback pin, and the dynamic-vision image is the candidate its private profile will use.
+        # No fixture body owns the Basalt .basalt pack, so both are named offers rather than launches.
         rollback = {'strata-7695859aa13a', 'strata-296b59d2f73c',
                     'strata-vision-870aedd9e1eb', 'strata-sm75-870aedd9e1eb',
                     'strata-vision-70ac2f24647c', 'strata-sm75-70ac2f24647c',
                     QWEN4, QWEN4_ROLLBACK, 'betelgeuse-v0.10.1',
-                    'llama-cpp-nemochonk-e922afc6eaaf'}
+                    'llama-cpp-nemochonk-e922afc6eaaf',
+                    'basalt-ada-0.12.0-ada.2', 'basalt-ada-0.12.0-ada.2-dynamic-vision'}
         used = set()
         for name in DEFINITIONS:
             definition = read(machine.HOME / (name + '.json'))
